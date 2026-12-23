@@ -89,13 +89,24 @@ func NewOpenF1(c *fetch.Client, now func() time.Time) *OpenF1 {
 	return &OpenF1{client: c, now: now}
 }
 
+// CheckSeason returns an error if OpenF1 has no data for a season.
+func CheckSeason(season int) error {
+	if season < firstOpenF1Season {
+		return clierr.New(
+			fmt.Sprintf("戦略とペースを表示できるのは%d年以降のレースだけです", firstOpenF1Season),
+			"それより前のレースは f1 result で結果を確認できます")
+	}
+	return nil
+}
+
 // RaceSession finds the session of a race. The APIs share no identifier and
 // can disagree about the start time, so it takes the nearest race.
 func (o *OpenF1) RaceSession(ctx context.Context, race Race) (Session, error) {
-	if race.Season < firstOpenF1Season || race.Start == nil {
-		return Session{}, clierr.New(
-			fmt.Sprintf("戦略とペースを表示できるのは%d年以降のレースだけです", firstOpenF1Season),
-			"それより前のレースは f1 result で結果を確認できます")
+	if err := CheckSeason(race.Season); err != nil {
+		return Session{}, err
+	}
+	if race.Start == nil {
+		return Session{}, notPublished()
 	}
 	url := fmt.Sprintf("%s/sessions?year=%d&session_name=Race", openF1URL, race.Season)
 	sessions, err := fetch.GetJSON(ctx, o.client, url, fetch.Options[[]Session]{TTL: yearTTL(race.Season, o.now())})

@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"f1-cli/internal/fetch"
 	"f1-cli/internal/render"
 	"f1-cli/internal/testapi"
 )
@@ -20,6 +21,8 @@ type setup struct {
 	now   string
 	style render.Style
 	api   *testapi.API
+	// client keeps its cache between runs; by default every run starts empty.
+	client *fetch.Client
 }
 
 func run(t *testing.T, s setup, args ...string) result {
@@ -38,9 +41,12 @@ func run(t *testing.T, s setup, args ...string) result {
 		t.Fatal(err)
 	}
 	now := func() time.Time { return day }
+	if s.client == nil {
+		s.client = s.api.Client(t, now)
+	}
 	var stdout, stderr bytes.Buffer
 	code := Run(t.Context(), args, Env{
-		Client: s.api.Client(t, now), Now: now, Stdout: &stdout, Stderr: &stderr, Style: s.style, Version: "1.2.3",
+		Client: s.client, Now: now, Stdout: &stdout, Stderr: &stderr, Style: s.style, Version: "1.2.3",
 	})
 	return result{code, stdout.String(), stderr.String()}
 }
@@ -199,4 +205,48 @@ func TestVersion(t *testing.T) {
 
 func TestReportsErrors(t *testing.T) {
 	run(t, setup{}, "result", "spain").wantError(t, 1, "Barcelona Grand Prix", "Spanish Grand Prix")
+}
+
+func TestStrategy(t *testing.T) {
+	run(t, setup{}, "strategy").wantOK(t, "Abu Dhabi Grand Prix 2026", "S14", "VSC: 2周目、38-39周目")
+
+	v := run(t, setup{}, "strategy", "abu", "dhabi", "--json").decode(t)
+	if v["race"].(map[string]any)["round"] != 23.0 || v["totalLaps"] != 58.0 || len(v["rows"].([]any)) != 22 || len(v["neutral"].([]any)) != 2 {
+		t.Errorf("race %v, totalLaps %v", v["race"], v["totalLaps"])
+	}
+}
+
+func TestStrategyBeforeOpenF1(t *testing.T) {
+	run(t, setup{}, "strategy", "--year", "2022").wantError(t, 1, "2023年以降")
+	run(t, setup{}, "pace", "VER", "PER", "--year", "2022").wantError(t, 1, "2023年以降")
+}
+
+func TestFinishedRaceIsReadFromCache(t *testing.T) {
+	api := new(testapi.API)
+	client := api.Client(t, func() time.Time { return time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC) })
+	for _, args := range [][]string{{"strategy", "abu", "dhabi"}, {"pace", "VER", "PIA"}, {"result"}} {
+		run(t, setup{client: client}, args...).wantOK(t)
+		before := api.Calls()
+		run(t, setup{client: client}, args...).wantOK(t)
+		if n := api.Calls() - before; n != 0 {
+			t.Errorf("%v: %d requests on the second run", args, n)
+		}
+	}
+}
+
+func TestPace(t *testing.T) {
+	run(t, setup{}, "pace", "VER", "PIA", "abu", "dhabi").wantOK(t, "VER が平均 0.327 秒/周 速い")
+
+	v := run(t, setup{}, "pace", "ver", "pia", "--json").decode(t)
+	if v["race"].(map[string]any)["round"] != 23.0 || v["commonLaps"] != 50.0 || v["a"].(map[string]any)["code"] != "VER" {
+		t.Errorf("race %v, commonLaps %v", v["race"], v["commonLaps"])
+	}
+}
+
+func TestPaceErrors(t *testing.T) {
+	run(t, setup{}, "pace", "VER").wantError(t, 2, "f1 pace VER NOR")
+	run(t, setup{}, "pace").wantError(t, 2, "f1 pace VER NOR")
+	run(t, setup{}, "pace", "VER", "ver").wantError(t, 2, "同じ選手")
+	run(t, setup{}, "pace", "VER", "XXX").wantError(t, 1, "XXX", "PIA")
+	run(t, setup{}, "pace", "VER", "LIN").wantError(t, 1, "LIN", "比較できる周がありません")
 }

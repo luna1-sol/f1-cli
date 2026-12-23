@@ -9,8 +9,10 @@ import (
 	"fmt"
 	"io"
 	"strings"
+	"sync"
 	"time"
 
+	"f1-cli/internal/analysis"
 	"f1-cli/internal/clierr"
 	"f1-cli/internal/f1api"
 	"f1-cli/internal/fetch"
@@ -109,6 +111,10 @@ func (a *app) run(ctx context.Context, args []string) error {
 		command = a.standings
 	case "result":
 		command = a.result
+	case "strategy":
+		command = a.strategy
+	case "pace":
+		command = a.pace
 	default:
 		return clierr.Usage(fmt.Sprintf("「%s」というコマンドはありません", name), seeHelp)
 	}
@@ -245,6 +251,123 @@ func (a *app) result(ctx context.Context, o options) error {
 		}{race, rows})
 	}
 	return a.print(render.Result(race, rows, a.Style))
+}
+
+func (a *app) strategy(ctx context.Context, o options) error {
+	race, session, err := a.session(ctx, o.args, o.year)
+	if err != nil {
+		return err
+	}
+	var (
+		drivers  []f1api.Driver
+		stints   []f1api.Stint
+		results  []f1api.SessionResult
+		messages []f1api.RaceControlMessage
+	)
+	err = together(
+		load(ctx, session, a.openF1.Drivers, &drivers),
+		load(ctx, session, a.openF1.Stints, &stints),
+		load(ctx, session, a.openF1.Results, &results),
+		load(ctx, session, a.openF1.RaceControl, &messages))
+	if err != nil {
+		return err
+	}
+	s := analysis.BuildStrategy(drivers, stints, results, messages)
+	if o.json {
+		return a.printJSON(struct {
+			Race f1api.Race `json:"race"`
+			analysis.Strategy
+		}{race, s})
+	}
+	return a.print(render.Strategy(race, s, a.Style))
+}
+
+func (a *app) pace(ctx context.Context, o options) error {
+	if len(o.args) < 2 {
+		return clierr.Usage("比較する選手を2人指定してください", "例: f1 pace VER NOR monza")
+	}
+	race, session, err := a.session(ctx, o.args[2:], o.year)
+	if err != nil {
+		return err
+	}
+	// Check the names first: the other data takes much longer to download.
+	entered, err := a.openF1.Drivers(ctx, session)
+	if err != nil {
+		return err
+	}
+	first, err := analysis.FindDriver(entered, o.args[0])
+	if err != nil {
+		return err
+	}
+	second, err := analysis.FindDriver(entered, o.args[1])
+	if err != nil {
+		return err
+	}
+	var (
+		laps     []f1api.Lap
+		pits     []f1api.Pit
+		stints   []f1api.Stint
+		messages []f1api.RaceControlMessage
+	)
+	err = together(
+		load(ctx, session, a.openF1.Laps, &laps),
+		load(ctx, session, a.openF1.Pits, &pits),
+		load(ctx, session, a.openF1.Stints, &stints),
+		load(ctx, session, a.openF1.RaceControl, &messages))
+	if err != nil {
+		return err
+	}
+	p, err := analysis.BuildPace(first, second, laps, pits, stints, messages)
+	if err != nil {
+		return err
+	}
+	if o.json {
+		return a.printJSON(struct {
+			Race f1api.Race `json:"race"`
+			analysis.Pace
+		}{race, p})
+	}
+	return a.print(render.Pace(race, p, a.Style))
+}
+
+// load returns a function that stores the result of get in to.
+func load[T any](ctx context.Context, s f1api.Session, get func(context.Context, f1api.Session) (T, error), to *T) func() error {
+	return func() (err error) {
+		*to, err = get(ctx, s)
+		return err
+	}
+}
+
+// together runs tasks at the same time and returns the first error in their
+// order.
+func together(tasks ...func() error) error {
+	errs := make([]error, len(tasks))
+	var wg sync.WaitGroup
+	for i, task := range tasks {
+		wg.Go(func() { errs[i] = task() })
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// session finds the race named by the remaining arguments, on both APIs.
+func (a *app) session(ctx context.Context, words []string, year int) (f1api.Race, f1api.Session, error) {
+	if year != 0 {
+		if err := f1api.CheckSeason(year); err != nil {
+			return f1api.Race{}, f1api.Session{}, err
+		}
+	}
+	race, err := a.race(ctx, words, year)
+	if err != nil {
+		return race, f1api.Session{}, err
+	}
+	session, err := a.openF1.RaceSession(ctx, race)
+	return race, session, err
 }
 
 // race finds the race named by the remaining arguments of a command.
