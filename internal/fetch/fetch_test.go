@@ -275,3 +275,18 @@ func TestWorksWithoutWritableCache(t *testing.T) {
 	s := &server{replies: []func() (*http.Response, error){reply(200, `{"N":1}`)}}
 	mustGet(t, New(Config{CacheDir: file, Transport: s}), openF1, time.Hour, 1)
 }
+
+// Data saved while it could still change must not be kept once such data no
+// longer changes: the copy may be of an earlier state.
+func TestTTLCountsFromWhenDataWasSaved(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		s := &server{replies: []func() (*http.Response, error){reply(200, `{"N":1}`), reply(200, `{"N":2}`), reply(200, `{"N":3}`)}}
+		c := New(Config{CacheDir: dir, Transport: s})
+		mustGet(t, c, jolpica, time.Minute, 1)
+		time.Sleep(time.Hour)
+		mustGet(t, c, jolpica, Forever, 2)
+		time.Sleep(time.Hour)
+		mustGet(t, c, jolpica, Forever, 2)
+	})
+}

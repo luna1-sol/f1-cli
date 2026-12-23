@@ -184,3 +184,28 @@ func TestBuildPaceWithoutPitData(t *testing.T) {
 		t.Errorf("driver 2 has %d clean laps, want 7", got)
 	}
 }
+
+// "In this lap" is about the lap of the leader. Cars that start the same lap
+// after the message still follow the safety car.
+func TestBuildPaceExcludesLastSafetyCarLap(t *testing.T) {
+	leader, follower := minuteLaps(1, 8), minuteLaps(2, 8)
+	for i := range follower {
+		start := follower[i].DateStart.Add(30 * time.Second)
+		follower[i].DateStart = &start
+	}
+	deployed := message(3, 4, "SafetyCar", "", "SAFETY CAR DEPLOYED")
+	in := message(5, 6, "SafetyCar", "", "SAFETY CAR IN THIS LAP")
+	deployed.Date, in.Date = deployed.Date.Add(10*time.Second), in.Date.Add(20*time.Second)
+	p, err := BuildPace(f1api.Driver{DriverNumber: 1}, f1api.Driver{DriverNumber: 2},
+		append(leader, follower...), nil, nil, []f1api.RaceControlMessage{deployed, in})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cleanLapNumbers(p.A); !slices.Equal(got, []int{2, 3, 7, 8}) {
+		t.Errorf("clean laps of the leader = %v", got)
+	}
+	// Lap 6 of the follower starts 10 seconds after the message.
+	if got := cleanLapNumbers(p.B); !slices.Equal(got, []int{2, 7, 8}) {
+		t.Errorf("clean laps of the follower = %v", got)
+	}
+}

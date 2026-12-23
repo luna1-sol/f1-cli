@@ -92,6 +92,9 @@ func sleep(ctx context.Context, d time.Duration) error {
 
 // Options controls how a response is cached.
 type Options[T any] struct {
+	// TTL is how long a response received now stays fresh. It is stored with
+	// the response, so asking for Forever later does not keep a copy that was
+	// saved while the data could still change.
 	TTL time.Duration
 	// Complete reports whether a body is worth keeping. Nil keeps every body.
 	Complete func(T) bool
@@ -99,6 +102,7 @@ type Options[T any] struct {
 
 type entry struct {
 	SavedAt time.Time       `json:"savedAt"`
+	TTL     time.Duration   `json:"ttl"`
 	URL     string          `json:"url"`
 	Body    json.RawMessage `json:"body"`
 }
@@ -108,8 +112,8 @@ type entry struct {
 func GetJSON[T any](ctx context.Context, c *Client, rawURL string, o Options[T]) (T, error) {
 	var zero T
 	path := c.cachePath(rawURL)
-	cached, savedAt, hit := readCache[T](path)
-	if hit && c.cfg.Now().Sub(savedAt) < o.TTL {
+	cached, saved, hit := readCache[T](path)
+	if hit && c.cfg.Now().Sub(saved.SavedAt) < saved.TTL {
 		return cached, nil
 	}
 
@@ -127,7 +131,7 @@ func GetJSON[T any](ctx context.Context, c *Client, rawURL string, o Options[T])
 	}
 	if o.Complete == nil || o.Complete(v) {
 		// The cache only saves time, so a failure to write it is not an error.
-		_ = writeCache(path, entry{SavedAt: c.cfg.Now(), URL: rawURL, Body: body})
+		_ = writeCache(path, entry{SavedAt: c.cfg.Now(), TTL: o.TTL, URL: rawURL, Body: body})
 	}
 	return v, nil
 }
@@ -137,17 +141,16 @@ func (c *Client) cachePath(rawURL string) string {
 	return filepath.Join(c.cfg.CacheDir, hex.EncodeToString(sum[:])+".json")
 }
 
-func readCache[T any](path string) (v T, savedAt time.Time, ok bool) {
+func readCache[T any](path string) (v T, e entry, ok bool) {
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return v, savedAt, false
+		return v, e, false
 	}
-	var e entry
 	if json.Unmarshal(data, &e) != nil || json.Unmarshal(e.Body, &v) != nil {
 		var zero T
-		return zero, savedAt, false
+		return zero, entry{}, false
 	}
-	return v, e.SavedAt, true
+	return v, e, true
 }
 
 // writeCache replaces path in one step, so that an interrupted run cannot

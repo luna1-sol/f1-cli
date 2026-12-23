@@ -72,7 +72,7 @@ type RaceControlMessage struct {
 type SessionResult struct {
 	Position     *int `json:"position"`
 	DriverNumber int  `json:"driver_number"`
-	NumberOfLaps int  `json:"number_of_laps"`
+	NumberOfLaps *int `json:"number_of_laps"` // nil for disqualified drivers
 	DNF          bool `json:"dnf"`
 	DNS          bool `json:"dns"`
 	DSQ          bool `json:"dsq"`

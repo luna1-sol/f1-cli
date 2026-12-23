@@ -83,7 +83,7 @@ func BuildPace(a, b f1api.Driver, laps []f1api.Lap, pits []f1api.Pit, stints []f
 	if a.DriverNumber == b.DriverNumber {
 		return Pace{}, clierr.Usage("同じ選手同士は比較できません", "別の選手を2人指定してください")
 	}
-	neutral := NeutralPeriods(messages)
+	neutral := untilGreen(NeutralPeriods(messages), laps)
 	p := Pace{
 		A:      driverPace(a, laps, pits, stints, neutral),
 		B:      driverPace(b, laps, pits, stints, neutral),
@@ -165,6 +165,28 @@ func driverPace(d f1api.Driver, laps []f1api.Lap, pits []f1api.Pit, stints []f1a
 		p.Stints = append(p.Stints, stint)
 	}
 	return p
+}
+
+// untilGreen extends each safety car to the moment the leader completes its
+// last lap. The message that ends it comes earlier, while cars further back
+// have yet to start that lap.
+func untilGreen(periods []NeutralPeriod, laps []f1api.Lap) []NeutralPeriod {
+	periods = slices.Clone(periods)
+	for i, p := range periods {
+		if p.Kind != SafetyCar {
+			continue
+		}
+		var green *time.Time
+		for _, l := range laps {
+			if l.LapNumber == p.EndLap+1 && l.DateStart != nil && (green == nil || l.DateStart.Before(*green)) {
+				green = l.DateStart
+			}
+		}
+		if green != nil && green.After(p.EndDate) {
+			periods[i].EndDate = *green
+		}
+	}
+	return periods
 }
 
 // restartLaps returns the first lap that starts after each red flag. Race

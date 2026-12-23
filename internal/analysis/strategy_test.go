@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"encoding/json"
 	"reflect"
 	"testing"
 
@@ -50,7 +51,7 @@ func TestBuildStrategyDropsBrokenStints(t *testing.T) {
 	for _, s := range stints {
 		if !seen[s.DriverNumber] {
 			seen[s.DriverNumber] = true
-			results = append(results, f1api.SessionResult{DriverNumber: s.DriverNumber, NumberOfLaps: 58})
+			results = append(results, f1api.SessionResult{DriverNumber: s.DriverNumber, NumberOfLaps: new(58)})
 		}
 	}
 	kept := 0
@@ -70,11 +71,34 @@ func TestBuildStrategyDropsBrokenStints(t *testing.T) {
 func TestBuildStrategyIncompleteData(t *testing.T) {
 	s := BuildStrategy(nil,
 		[]f1api.Stint{{DriverNumber: 7, LapStart: 1, LapEnd: 5}},
-		[]f1api.SessionResult{{DriverNumber: 7, NumberOfLaps: 5, DSQ: true, DNF: true}, {DriverNumber: 8, DNS: true}}, nil)
+		[]f1api.SessionResult{{DriverNumber: 7, NumberOfLaps: new(5), DSQ: true, DNF: true}, {DriverNumber: 8, DNS: true}}, nil)
 	if r := s.Rows[0]; r.Code != "7" || r.Status != "DSQ" || r.Stints[0].Compound != "UNKNOWN" {
 		t.Errorf("row = %+v", r)
 	}
 	if r := s.Rows[1]; r.Status != "DNS" {
 		t.Errorf("row = %+v", r)
+	}
+}
+
+// The API leaves out the number of laps of disqualified drivers.
+func TestBuildStrategyDisqualifiedWithoutLaps(t *testing.T) {
+	var results []f1api.SessionResult
+	if err := json.Unmarshal([]byte(`[
+		{"driver_number": 1, "number_of_laps": 56, "position": 1},
+		{"driver_number": 16, "number_of_laps": null, "dsq": true},
+		{"driver_number": 20, "number_of_laps": null, "dns": true}]`), &results); err != nil {
+		t.Fatal(err)
+	}
+	medium, hard := "MEDIUM", "HARD"
+	s := BuildStrategy(nil, []f1api.Stint{
+		{DriverNumber: 16, LapStart: 1, LapEnd: 15, Compound: &medium},
+		{DriverNumber: 16, LapStart: 16, LapEnd: 56, Compound: &hard},
+	}, results, nil)
+	want := []StrategyStint{{"MEDIUM", 1, 15, 0}, {"HARD", 16, 56, 0}}
+	if r := s.Rows[1]; r.Status != "DSQ" || r.Laps != 56 || !reflect.DeepEqual(r.Stints, want) {
+		t.Errorf("disqualified driver = %+v", r)
+	}
+	if r := s.Rows[2]; r.Laps != 0 || len(r.Stints) != 0 {
+		t.Errorf("driver who did not start = %+v", r)
 	}
 }

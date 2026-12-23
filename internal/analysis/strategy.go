@@ -50,7 +50,8 @@ func BuildStrategy(drivers []f1api.Driver, stints []f1api.Stint, results []f1api
 	}
 	s := Strategy{Rows: []StrategyRow{}, Neutral: NeutralPeriods(messages)}
 	for _, r := range results {
-		s.TotalLaps = max(s.TotalLaps, r.NumberOfLaps)
+		laps := completedLaps(r, stints)
+		s.TotalLaps = max(s.TotalLaps, laps)
 		d := byNumber[r.DriverNumber]
 		code := d.NameAcronym
 		if code == "" {
@@ -62,11 +63,26 @@ func BuildStrategy(drivers []f1api.Driver, stints []f1api.Stint, results []f1api
 			Colour:   colour(d),
 			Position: r.Position,
 			Status:   status(r),
-			Laps:     r.NumberOfLaps,
-			Stints:   driverStints(stints, r.DriverNumber, r.NumberOfLaps),
+			Laps:     laps,
+			Stints:   driverStints(stints, r.DriverNumber, laps),
 		})
 	}
 	return s
+}
+
+// completedLaps returns the number of laps of a driver, from their stints if
+// the result does not say.
+func completedLaps(r f1api.SessionResult, stints []f1api.Stint) int {
+	if r.NumberOfLaps != nil {
+		return *r.NumberOfLaps
+	}
+	laps := 0
+	for _, s := range stints {
+		if s.DriverNumber == r.DriverNumber {
+			laps = max(laps, s.LapEnd)
+		}
+	}
+	return laps
 }
 
 func status(r f1api.SessionResult) string {

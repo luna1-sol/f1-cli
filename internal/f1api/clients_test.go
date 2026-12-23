@@ -149,3 +149,35 @@ func TestOpenF1Data(t *testing.T) {
 		t.Errorf("race control: %d, %v", len(messages), err)
 	}
 }
+
+func TestRefreshesDataSavedTooEarly(t *testing.T) {
+	now := time.Date(2026, 12, 6, 17, 0, 0, 0, time.UTC) // four hours after the start
+	clock := func() time.Time { return now }
+	api := new(testapi.API)
+	c := api.Client(t, clock)
+	j, o := NewJolpica(c, clock), NewOpenF1(c, clock)
+	start := time.Date(2026, 12, 6, 13, 0, 0, 0, time.UTC)
+	read := func() int {
+		t.Helper()
+		before := api.Calls()
+		if _, err := j.Results(t.Context(), Race{Season: 2026, Round: 23, Start: &start}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := j.DriverStandings(t.Context(), 2026); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := o.Stints(t.Context(), Session{SessionKey: 11436, DateStart: start}); err != nil {
+			t.Fatal(err)
+		}
+		return api.Calls() - before
+	}
+	read()
+	now = now.AddDate(0, 2, 0)
+	if n := read(); n != 3 {
+		t.Errorf("%d requests in the next year, want 3 for final data", n)
+	}
+	now = now.AddDate(0, 2, 0)
+	if n := read(); n != 0 {
+		t.Errorf("%d requests for final data that was saved, want none", n)
+	}
+}
