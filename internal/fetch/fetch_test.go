@@ -290,3 +290,74 @@ func TestTTLCountsFromWhenDataWasSaved(t *testing.T) {
 		mustGet(t, c, jolpica, Forever, 2)
 	})
 }
+
+func TestKeepsMissingAnswers(t *testing.T) {
+	for name, first := range map[string]func() (*http.Response, error){
+		"not found":  reply(404, `{}`),
+		"incomplete": reply(200, `{"N":0}`),
+	} {
+		dir := t.TempDir()
+		synctest.Test(t, func(t *testing.T) {
+			warnings := 0
+			s := &server{replies: []func() (*http.Response, error){first, offline}}
+			c := New(Config{CacheDir: dir, Transport: s, Warn: func(string) { warnings++ }})
+			o := Options[value]{TTL: Forever, Complete: func(v value) bool { return v.N > 0 }, IncompleteTTL: time.Hour}
+			check := func() {
+				t.Helper()
+				v, err := GetJSON(t.Context(), c, openF1, o)
+				if name == "not found" && !errors.Is(err, ErrNotFound) || name == "incomplete" && (err != nil || v.N != 0) {
+					t.Errorf("%s: got %v, %v", name, v, err)
+				}
+			}
+			check()
+			check()
+			if len(s.calls) != 1 {
+				t.Errorf("%s: %d requests while fresh, want 1", name, len(s.calls))
+			}
+			time.Sleep(2 * time.Hour)
+			check() // offline, so the old answer still counts
+			if len(s.calls) != 2 || warnings != 1 {
+				t.Errorf("%s: %d requests, %d warnings after expiry", name, len(s.calls), warnings)
+			}
+		})
+	}
+}
+
+func TestWithoutCacheDir(t *testing.T) {
+	t.Chdir(t.TempDir())
+	s := &server{replies: []func() (*http.Response, error){reply(200, `{"N":1}`), reply(200, `{"N":2}`)}}
+	c := New(Config{Transport: s})
+	mustGet(t, c, jolpica, Forever, 1)
+	mustGet(t, c, jolpica, Forever, 2)
+	if files, _ := filepath.Glob("*"); len(files) != 0 {
+		t.Errorf("wrote %v to the working directory", files)
+	}
+}
+
+func TestWarnsOncePerProblem(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		var warnings []string
+		s := &server{replies: []func() (*http.Response, error){reply(200, `{"N":1}`), reply(200, `{"N":1}`), reply(200, `{"N":1}`), offline}}
+		c := New(Config{CacheDir: dir, Transport: s, Warn: func(m string) { warnings = append(warnings, m) }})
+		urls := []string{openF1 + "?a", openF1 + "?b", jolpica}
+		for range 2 {
+			for _, u := range urls {
+				mustGet(t, c, u, time.Second, 1)
+			}
+			time.Sleep(time.Minute)
+		}
+		if len(warnings) != 2 {
+			t.Errorf("warnings = %q, want one for each host", warnings)
+		}
+	})
+}
+
+func TestRefetchesDataSavedInTheFuture(t *testing.T) {
+	now := time.Date(2026, 12, 6, 21, 0, 0, 0, time.UTC) // nine hours ahead
+	s := &server{replies: []func() (*http.Response, error){reply(200, `{"N":1}`), reply(200, `{"N":2}`)}}
+	c := New(Config{CacheDir: t.TempDir(), Transport: s, Now: func() time.Time { return now }, Sleep: func(context.Context, time.Duration) error { return nil }})
+	mustGet(t, c, jolpica, 10*time.Minute, 1)
+	now = now.Add(-9 * time.Hour)
+	mustGet(t, c, jolpica, 10*time.Minute, 2)
+}

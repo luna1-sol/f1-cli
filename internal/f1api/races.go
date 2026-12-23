@@ -93,8 +93,9 @@ func CurrentYear(now time.Time) int { return now.In(Tokyo).Year() }
 // ResolveRace finds the finished race meant by query, which may be a round
 // number or part of the name or place of a race. An empty query means the
 // latest race. Year 0 means the current season, or the previous one if the
-// race has not been held yet.
-func ResolveRace(ctx context.Context, calendar func(context.Context, int) ([]Race, error), query string, year int, now time.Time) (Race, error) {
+// race has not been held yet. If query also matches races that are still to
+// come, note is called with a message about them.
+func ResolveRace(ctx context.Context, calendar func(context.Context, int) ([]Race, error), query string, year int, now time.Time, note func(string)) (Race, error) {
 	years := []int{year}
 	if year == 0 {
 		y := CurrentYear(now)
@@ -115,11 +116,14 @@ func ResolveRace(ctx context.Context, calendar func(context.Context, int) ([]Rac
 		if query != "" {
 			matches = matchRaces(races, query)
 		}
-		var finished []Race
+		var finished, later []Race
 		for _, r := range matches {
 			if r.Finished(now) {
 				finished = append(finished, r)
-			} else if upcoming == nil {
+				continue
+			}
+			later = append(later, r)
+			if upcoming == nil {
 				upcoming = &r
 			}
 		}
@@ -133,6 +137,9 @@ func ResolveRace(ctx context.Context, calendar func(context.Context, int) ([]Rac
 				fmt.Sprintf("「%s」に当てはまるレースが複数あります", query),
 				"次のどれかを指定してください:\n"+listRaces(finished))
 		default:
+			if len(later) > 0 {
+				note(fmt.Sprintf("「%s」は、まだ開催されていない次のレースにも当てはまります:\n%s", query, listRaces(later)))
+			}
 			return finished[0], nil
 		}
 	}

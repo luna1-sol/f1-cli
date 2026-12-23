@@ -372,8 +372,29 @@ func (a *app) session(ctx context.Context, words []string, year int) (f1api.Race
 
 // race finds the race named by the remaining arguments of a command.
 func (a *app) race(ctx context.Context, words []string, year int) (f1api.Race, error) {
-	return f1api.ResolveRace(ctx, a.jolpica.Calendar, strings.Join(words, " "), year, a.Now())
+	// Early in the year, a race of the previous season may be saved although the
+	// new calendar is not. Being offline must not hide it.
+	var unavailable error
+	calendar := func(ctx context.Context, y int) ([]f1api.Race, error) {
+		races, err := a.jolpica.Calendar(ctx, y)
+		if err != nil && year == 0 && y == f1api.CurrentYear(a.Now()) && ctx.Err() == nil {
+			unavailable = err
+			return nil, nil
+		}
+		return races, err
+	}
+	race, err := f1api.ResolveRace(ctx, calendar, strings.Join(words, " "), year, a.Now(), a.note)
+	if unavailable != nil {
+		if err != nil {
+			return race, unavailable
+		}
+		a.note(fmt.Sprintf("%d年の日程を取得できないため、%d年のレースを表示します", f1api.CurrentYear(a.Now()), race.Season))
+	}
+	return race, err
 }
+
+// note tells the user something about the output, without becoming part of it.
+func (a *app) note(message string) { fmt.Fprintln(a.Stderr, "注意: "+message) }
 
 func (a *app) print(s string) error {
 	_, err := io.WriteString(a.Stdout, s)

@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"f1-cli/internal/f1api"
 )
 
 func TestJST(t *testing.T) {
@@ -75,5 +77,41 @@ func TestTable(t *testing.T) {
 		if Width(line) > 5 {
 			t.Errorf("line %q is wider than 5", line)
 		}
+	}
+}
+
+func TestNextWithoutStartTime(t *testing.T) {
+	r := f1api.Race{Season: 2027, Round: 1, Name: "Australian Grand Prix", Date: "2027-03-07"}
+	if out := Next(&r, 2027, Style{Width: 80}); !strings.Contains(out, "決勝  2027/03/07(日) 時刻未定") {
+		t.Errorf("no date in\n%s", out)
+	}
+	practice := time.Date(2027, 3, 5, 1, 30, 0, 0, time.UTC)
+	r.Sessions = []f1api.RaceSession{{Name: "Practice 1", Start: practice}}
+	if out := Next(&r, 2027, Style{Width: 80}); !strings.Contains(out, "フリー走行1") || !strings.Contains(out, "2027/03/07(日) 時刻未定") {
+		t.Errorf("incomplete sessions in\n%s", out)
+	}
+}
+
+func TestResultShowsDisqualification(t *testing.T) {
+	gap := "+2.225"
+	out := Result(f1api.Race{Date: "2023-10-22"}, []f1api.ResultRow{
+		{Position: "1", Code: "VER", Laps: 56, Status: "Finished"},
+		{Position: "19", Code: "HAM", Laps: 56, Time: &gap, Status: "Disqualified"},
+	}, Style{Width: 80})
+	line := ""
+	for l := range strings.Lines(out) {
+		if strings.Contains(l, "HAM") {
+			line = l
+		}
+	}
+	if !strings.Contains(line, "Disqualified") || strings.Contains(line, "+2.225") || strings.Contains(line, "19") {
+		t.Errorf("line = %q", line)
+	}
+}
+
+func TestFitKeepsColourCodesWhole(t *testing.T) {
+	painted := "\x1b[38;5;196mabcdefghij\x1b[0m"
+	if got := fit(painted, 6); got != "\x1b[38;5;196mabcd\x1b[0m.." {
+		t.Errorf("fit = %q", got)
 	}
 }

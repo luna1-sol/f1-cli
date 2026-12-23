@@ -56,7 +56,7 @@ func TestResolveRace(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			now := at(tt.now)
 			j := NewJolpica(new(testapi.API).Client(t, now), now)
-			got, err := ResolveRace(t.Context(), j.Calendar, tt.query, tt.year, now())
+			got, err := ResolveRace(t.Context(), j.Calendar, tt.query, tt.year, now(), func(string) {})
 			if tt.err == nil {
 				if err != nil || got.Season != 2026 || got.Round != tt.want {
 					t.Fatalf("got %d round %d, %v; want 2026 round %d", got.Season, got.Round, err, tt.want)
@@ -84,7 +84,7 @@ func TestResolveRaceUsesJapaneseYear(t *testing.T) {
 		return nil, nil
 	}
 	now := time.Date(2026, 12, 31, 16, 0, 0, 0, time.UTC) // 01:00 on 1 January in Japan
-	if _, err := ResolveRace(t.Context(), calendar, "", 0, now); err == nil {
+	if _, err := ResolveRace(t.Context(), calendar, "", 0, now, func(string) {}); err == nil {
 		t.Error("no error for empty calendars")
 	}
 	if len(asked) != 2 || asked[0] != 2027 || asked[1] != 2026 {
@@ -120,5 +120,29 @@ func TestFinishedAndDataTTL(t *testing.T) {
 	}
 	if !undated.Finished(time.Date(1950, 5, 14, 0, 0, 0, 0, time.UTC)) {
 		t.Error("race without a start time not finished the next day")
+	}
+}
+
+func TestResolveRaceMentionsUpcomingMatches(t *testing.T) {
+	for _, tt := range []struct {
+		now, query string
+		round      int
+		note       string // empty for no note
+	}{
+		{"2026-08-01", "spain", 7, "Spanish Grand Prix"},
+		{"2026-04-20", "austr", 1, "Austrian Grand Prix"},
+		{"2026-08-01", "barcelona", 7, ""},
+		{"2026-08-01", "", 11, ""},
+	} {
+		now := at(tt.now)
+		var notes []string
+		j := NewJolpica(new(testapi.API).Client(t, now), now)
+		r, err := ResolveRace(t.Context(), j.Calendar, tt.query, 0, now(), func(s string) { notes = append(notes, s) })
+		if err != nil || r.Round != tt.round {
+			t.Fatalf("%q: round %d, %v", tt.query, r.Round, err)
+		}
+		if tt.note == "" && len(notes) != 0 || tt.note != "" && (len(notes) != 1 || !strings.Contains(notes[0], tt.note)) {
+			t.Errorf("%q: notes = %q, want %q", tt.query, notes, tt.note)
+		}
 	}
 }

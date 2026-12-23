@@ -23,6 +23,8 @@ const (
 var recorded = map[string]string{
 	jolpica + "2026/races.json?limit=100":                "calendar-2026",
 	jolpica + "2026/23/results.json?limit=100":           "results-2026-23",
+	jolpica + "2023/18/results.json?limit=100":           "results-2023-18",
+	jolpica + "2024/14/results.json?limit=100":           "results-2024-14",
 	jolpica + "2026/driverstandings.json?limit=100":      "drivers-standings-2026",
 	jolpica + "2026/constructorstandings.json?limit=100": "constructors-standings-2026",
 	openF1 + "sessions?year=2026&session_name=Race":      "sessions-2026",

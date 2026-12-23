@@ -38,6 +38,10 @@ func Next(r *f1api.Race, season int, st Style) string {
 	for _, s := range r.Sessions {
 		rows = append(rows, []string{sessionNames[s.Name], JST(s.Start)})
 	}
+	if r.Start == nil {
+		// A new calendar may have dates before it has times.
+		rows = append(rows, []string{sessionNames["Race"], day(r.Date) + " 時刻未定"})
+	}
 	return lines(st, title(*r, fmt.Sprintf("第%d戦", r.Round)), place(*r), "") +
 		Table(rows, []bool{false, false}, st)
 }
@@ -87,12 +91,13 @@ func Result(r f1api.Race, results []f1api.ResultRow, st Style) string {
 			row[1] = x.Name
 		}
 		time := x.Status
-		if x.Time != nil {
+		switch {
+		case x.Disqualified():
+			row[0] = "D" // like R for retired
+		case x.LapsBehind > 0:
+			time = fmt.Sprintf("+%d周", x.LapsBehind)
+		case x.Time != nil:
 			time = *x.Time
-			// The API's gap of a lapped driver ignores the laps they are behind.
-			if behind := results[0].Laps - x.Laps; behind > 0 {
-				time = fmt.Sprintf("+%d周", behind)
-			}
 		}
 		rows = append(rows, append(row, strconv.Itoa(x.Grid), strconv.Itoa(x.Laps), time, points(x.Points)))
 	}

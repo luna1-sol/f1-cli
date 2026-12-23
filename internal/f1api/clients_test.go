@@ -1,12 +1,18 @@
 package f1api
 
 import (
+	"context"
 	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
 	"f1-cli/internal/clierr"
+	"f1-cli/internal/fetch"
 	"f1-cli/internal/testapi"
 )
 
@@ -179,5 +185,92 @@ func TestRefreshesDataSavedTooEarly(t *testing.T) {
 	now = now.AddDate(0, 2, 0)
 	if n := read(); n != 0 {
 		t.Errorf("%d requests for final data that was saved, want none", n)
+	}
+}
+
+func resultOf(t *testing.T, season, round int, code string) ResultRow {
+	t.Helper()
+	now := at("2026-12-23")
+	rows, err := NewJolpica(new(testapi.API).Client(t, now), now).Results(t.Context(), Race{Season: season, Round: round})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rows {
+		if r.Code == code {
+			return r
+		}
+	}
+	t.Fatalf("no result for %s", code)
+	return ResultRow{}
+}
+
+func TestResultsOfDisqualifiedDrivers(t *testing.T) {
+	if r := resultOf(t, 2023, 18, "HAM"); !r.Disqualified() || r.LapsBehind != 0 {
+		t.Errorf("HAM = %+v", r)
+	}
+	// The API has an empty time for this driver.
+	if r := resultOf(t, 2024, 14, "RUS"); !r.Disqualified() || r.Time != nil {
+		t.Errorf("RUS = %+v", r)
+	}
+	if r := resultOf(t, 2023, 18, "VER"); r.Disqualified() {
+		t.Errorf("VER = %+v", r)
+	}
+}
+
+// The API's gap of a lapped driver ignores the laps they are behind, so it
+// would place them ahead of drivers who finished in front.
+func TestResultsOfLappedDrivers(t *testing.T) {
+	for code, behind := range map[string]int{"SAI": 1, "PER": 2} {
+		if r := resultOf(t, 2026, 23, code); r.LapsBehind != behind || r.Time != nil {
+			t.Errorf("%s = %+v, want %d laps behind and no time", code, r, behind)
+		}
+	}
+	for _, code := range []string{"VER", "PIA", "LIN"} { // LIN retired on lap 1
+		if r := resultOf(t, 2026, 23, code); r.LapsBehind != 0 {
+			t.Errorf("%s = %+v", code, r)
+		}
+	}
+}
+
+// pagedStandings serves standings of 108 drivers in pages of at most 100.
+type pagedStandings struct{}
+
+func (pagedStandings) RoundTrip(r *http.Request) (*http.Response, error) {
+	offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+	var rows []string
+	for i := offset + 1; i <= min(offset+100, 108); i++ {
+		rows = append(rows, fmt.Sprintf(`{"position":"%d","points":"0","wins":"0","Driver":{"givenName":"Driver","familyName":"%d"}}`, i, i))
+	}
+	body := fmt.Sprintf(`{"MRData":{"total":"108","StandingsTable":{"StandingsLists":[{"DriverStandings":[%s]}]}}}`, strings.Join(rows, ","))
+	return &http.Response{StatusCode: 200, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(body))}, nil
+}
+
+func TestStandingsWithSeveralPages(t *testing.T) {
+	now := at("2026-12-23")
+	c := fetch.New(fetch.Config{CacheDir: t.TempDir(), Transport: pagedStandings{}, Now: now, Sleep: func(context.Context, time.Duration) error { return nil }})
+	rows, err := NewJolpica(c, now).DriverStandings(t.Context(), 1953)
+	if err != nil || len(rows) != 108 {
+		t.Fatalf("%d drivers, %v; want 108", len(rows), err)
+	}
+	for i, r := range rows {
+		if r.Position != i+1 {
+			t.Fatalf("row %d has position %d", i, r.Position)
+		}
+	}
+}
+
+// OpenF1 lacks the pit stops of some races. That must not require a request
+// each time.
+func TestRemembersMissingPits(t *testing.T) {
+	now := at("2026-12-23")
+	api := new(testapi.API)
+	o := NewOpenF1(api.Client(t, now), now)
+	for range 2 {
+		if pits, err := o.Pits(t.Context(), Session{SessionKey: 7953}); err != nil || len(pits) != 0 {
+			t.Fatalf("pits = %v, %v", pits, err)
+		}
+	}
+	if api.Calls() != 1 {
+		t.Errorf("%d requests, want 1", api.Calls())
 	}
 }

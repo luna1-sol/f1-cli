@@ -84,9 +84,10 @@ func BuildPace(a, b f1api.Driver, laps []f1api.Lap, pits []f1api.Pit, stints []f
 		return Pace{}, clierr.Usage("同じ選手同士は比較できません", "別の選手を2人指定してください")
 	}
 	neutral := untilGreen(NeutralPeriods(messages), laps)
+	starts := startProcedures(neutral, messages, laps)
 	p := Pace{
-		A:      driverPace(a, laps, pits, stints, neutral),
-		B:      driverPace(b, laps, pits, stints, neutral),
+		A:      driverPace(a, laps, pits, stints, neutral, starts),
+		B:      driverPace(b, laps, pits, stints, neutral, starts),
 		Deltas: []LapDelta{},
 	}
 	for _, d := range []DriverPace{p.A, p.B} {
@@ -114,7 +115,7 @@ func BuildPace(a, b f1api.Driver, laps []f1api.Lap, pits []f1api.Pit, stints []f
 	return p, nil
 }
 
-func driverPace(d f1api.Driver, laps []f1api.Lap, pits []f1api.Pit, stints []f1api.Stint, neutral []NeutralPeriod) DriverPace {
+func driverPace(d f1api.Driver, laps []f1api.Lap, pits []f1api.Pit, stints []f1api.Stint, neutral []NeutralPeriod, starts []startProcedure) DriverPace {
 	p := DriverPace{Code: d.NameAcronym, Colour: colour(d), CleanLaps: []CleanLap{}, Stints: []PaceStint{}}
 	pitLaps := map[int]bool{}
 	for _, pit := range pits {
@@ -135,7 +136,7 @@ func driverPace(d f1api.Driver, laps []f1api.Lap, pits []f1api.Pit, stints []f1a
 			pitLaps[l.LapNumber-1] = true
 		}
 	}
-	restarts := restartLaps(own, neutral)
+	starting := startLaps(own, starts)
 	for _, l := range own {
 		switch {
 		case l.LapNumber == 1:
@@ -144,7 +145,7 @@ func driverPace(d f1api.Driver, laps []f1api.Lap, pits []f1api.Pit, stints []f1a
 			p.Excluded.NoTime++
 		case l.IsPitOutLap || pitLaps[l.LapNumber]:
 			p.Excluded.Pit++
-		case restarts[l.LapNumber] || isNeutral(l, neutral):
+		case starting[l.LapNumber] || isNeutral(l, neutral):
 			p.Excluded.Neutral++
 		default:
 			p.CleanLaps = append(p.CleanLaps, CleanLap{Lap: l.LapNumber, Seconds: *l.LapDuration})
@@ -167,46 +168,96 @@ func driverPace(d f1api.Driver, laps []f1api.Lap, pits []f1api.Pit, stints []f1a
 	return p
 }
 
-// untilGreen extends each safety car to the moment the leader completes its
-// last lap. The message that ends it comes earlier, while cars further back
-// have yet to start that lap.
+// vscDelay is how long after "VSC ENDING" cars may still have to go slowly. In
+// 2026, laps that began up to 15 seconds after it lost 1 to 4 seconds, and
+// later ones none.
+const vscDelay = 15 * time.Second
+
+// untilGreen extends each period to when cars are racing again. A virtual
+// safety car ends shortly after its message. A safety car ends when the leader
+// completes the lap of its message, which cars further back may not even have
+// started.
 func untilGreen(periods []NeutralPeriod, laps []f1api.Lap) []NeutralPeriod {
 	periods = slices.Clone(periods)
 	for i, p := range periods {
-		if p.Kind != SafetyCar {
-			continue
-		}
-		var green *time.Time
-		for _, l := range laps {
-			if l.LapNumber == p.EndLap+1 && l.DateStart != nil && (green == nil || l.DateStart.Before(*green)) {
-				green = l.DateStart
-			}
-		}
-		if green != nil && green.After(p.EndDate) {
-			periods[i].EndDate = *green
+		switch p.Kind {
+		case VirtualSafetyCar:
+			periods[i].EndDate = p.EndDate.Add(vscDelay)
+		case SafetyCar:
+			periods[i].EndDate = leaderCompletes(p.EndLap, p.EndDate, laps)
 		}
 	}
 	return periods
 }
 
-// restartLaps returns the first lap that starts after each red flag. Race
-// control's last message comes before the cars are back on the grid, so this
-// lap is as slow as the first of the race.
-func restartLaps(laps []f1api.Lap, periods []NeutralPeriod) map[int]bool {
-	restarts := map[int]bool{}
-	for _, p := range periods {
-		if p.Kind != RedFlag {
-			continue
+// leaderCompletes returns when the leader completes a lap, which is when the
+// first car starts the next one. It returns after if that is not known, or
+// earlier.
+func leaderCompletes(lap int, after time.Time, laps []f1api.Lap) time.Time {
+	var first *time.Time
+	for _, l := range laps {
+		if l.LapNumber == lap+1 && l.DateStart != nil && (first == nil || l.DateStart.Before(*first)) {
+			first = l.DateStart
 		}
-		first := 0
-		for _, l := range laps {
-			if l.DateStart != nil && !l.DateStart.Before(p.EndDate) && (first == 0 || l.LapNumber < first) {
-				first = l.LapNumber
+	}
+	if first == nil || first.Before(after) {
+		return after
+	}
+	return *first
+}
+
+// startProcedure is the time in which the cars form up on the grid: from race
+// control's message until the leader completes that lap.
+type startProcedure struct{ from, to time.Time }
+
+// startProcedures finds the restarts after red flags, and the start of a wet
+// race that begins with formation laps that count as race laps.
+func startProcedures(periods []NeutralPeriod, messages []f1api.RaceControlMessage, laps []f1api.Lap) []startProcedure {
+	var starts []startProcedure
+	add := func(lap int, date time.Time) {
+		starts = append(starts, startProcedure{date, leaderCompletes(lap, date, laps)})
+	}
+	for _, p := range periods {
+		if p.Kind == RedFlag {
+			add(p.EndLap, p.EndDate)
+		}
+	}
+	for _, m := range messages {
+		for _, prefix := range []string{"STANDING START", "ROLLING START", "EXTRA FORMATION LAP"} {
+			if m.LapNumber != nil && strings.HasPrefix(m.Message, prefix) {
+				add(*m.LapNumber, m.Date)
 			}
 		}
-		restarts[first] = true
 	}
-	return restarts
+	return starts
+}
+
+// startLaps returns the laps during the start procedures, and the one after
+// each. That lap includes the start itself, so it is as slow as the first lap
+// of the race.
+func startLaps(laps []f1api.Lap, starts []startProcedure) map[int]bool {
+	starting := map[int]bool{}
+	for _, s := range starts {
+		next := 0
+		for _, l := range laps {
+			switch {
+			case l.DateStart == nil:
+			case !l.DateStart.Before(s.to):
+				if next == 0 || l.LapNumber < next {
+					next = l.LapNumber
+				}
+			case l.LapDuration != nil && lapEnd(l).After(s.from):
+				starting[l.LapNumber] = true
+			}
+		}
+		starting[next] = true
+	}
+	return starting
+}
+
+// lapEnd returns the end of a lap whose start and duration are known.
+func lapEnd(l f1api.Lap) time.Time {
+	return l.DateStart.Add(time.Duration(*l.LapDuration * float64(time.Second)))
 }
 
 // isNeutral reports whether the lap overlaps a neutral period. It compares
@@ -216,8 +267,7 @@ func isNeutral(l f1api.Lap, periods []NeutralPeriod) bool {
 		if l.DateStart == nil {
 			return p.StartLap <= l.LapNumber && l.LapNumber <= p.EndLap
 		}
-		end := l.DateStart.Add(time.Duration(*l.LapDuration * float64(time.Second)))
-		return l.DateStart.Before(p.EndDate) && end.After(p.StartDate)
+		return l.DateStart.Before(p.EndDate) && lapEnd(l).After(p.StartDate)
 	})
 }
 

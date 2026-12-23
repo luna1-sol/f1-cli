@@ -45,7 +45,7 @@ var minInterval = map[string]time.Duration{
 
 // Config configures a Client. Nil fields use the real network and clock.
 type Config struct {
-	CacheDir  string
+	CacheDir  string // empty to keep nothing
 	Transport http.RoundTripper
 	Now       func() time.Time
 	Sleep     func(context.Context, time.Duration) error
@@ -59,6 +59,8 @@ type Client struct {
 
 	mu   sync.Mutex
 	next map[string]time.Time // earliest start of the next request, by host
+
+	warned map[string]bool // messages already passed to Warn
 }
 
 // New returns a Client for cfg.
@@ -76,6 +78,8 @@ func New(cfg Config) *Client {
 		cfg:  cfg,
 		http: &http.Client{Transport: cfg.Transport},
 		next: map[string]time.Time{},
+
+		warned: map[string]bool{},
 	}
 }
 
@@ -96,15 +100,26 @@ type Options[T any] struct {
 	// the response, so asking for Forever later does not keep a copy that was
 	// saved while the data could still change.
 	TTL time.Duration
-	// Complete reports whether a body is worth keeping. Nil keeps every body.
+	// Complete reports whether a body has the expected data. Nil means always.
 	Complete func(T) bool
+	// IncompleteTTL is the TTL of incomplete bodies and of ErrNotFound. If it
+	// is zero, they are not kept.
+	IncompleteTTL time.Duration
 }
 
 type entry struct {
 	SavedAt time.Time       `json:"savedAt"`
 	TTL     time.Duration   `json:"ttl"`
 	URL     string          `json:"url"`
+	Missing bool            `json:"missing"` // the API answered ErrNotFound
 	Body    json.RawMessage `json:"body"`
+}
+
+// fresh reports whether e can be used without asking the API. An entry from
+// the future was saved while the clock was wrong, so its age is unknown.
+func (e entry) fresh(now time.Time) bool {
+	age := now.Sub(e.SavedAt)
+	return age >= 0 && age < e.TTL
 }
 
 // GetJSON returns the decoded body of rawURL, from the cache while it is fresh.
@@ -113,30 +128,70 @@ func GetJSON[T any](ctx context.Context, c *Client, rawURL string, o Options[T])
 	var zero T
 	path := c.cachePath(rawURL)
 	cached, saved, hit := readCache[T](path)
-	if hit && c.cfg.Now().Sub(saved.SavedAt) < saved.TTL {
+	fromCache := func() (T, error) {
+		if saved.Missing {
+			return zero, notFound(rawURL)
+		}
 		return cached, nil
 	}
+	if hit && saved.fresh(c.cfg.Now()) {
+		return fromCache()
+	}
 
+	keep := entry{TTL: o.TTL, URL: rawURL}
 	body, err := c.download(ctx, rawURL)
+	if errors.Is(err, ErrNotFound) {
+		keep.TTL, keep.Missing, keep.Body = o.IncompleteTTL, true, json.RawMessage("null")
+		c.save(path, keep)
+		return zero, err
+	}
 	if err != nil {
-		if !hit || ctx.Err() != nil || errors.Is(err, ErrNotFound) {
+		if !hit || ctx.Err() != nil {
 			return zero, err
 		}
-		c.cfg.Warn(fmt.Sprintf("%s。保存済みの古いデータを表示します", err))
-		return cached, nil
+		c.warn(fmt.Sprintf("%s。保存済みの古いデータを表示します", err))
+		return fromCache()
 	}
 	var v T
 	if err := json.Unmarshal(body, &v); err != nil {
 		return zero, clierr.New("APIの応答を読み取れませんでした", "APIの仕様が変わった可能性があります。詳細: "+err.Error())
 	}
-	if o.Complete == nil || o.Complete(v) {
-		// The cache only saves time, so a failure to write it is not an error.
-		_ = writeCache(path, entry{SavedAt: c.cfg.Now(), TTL: o.TTL, URL: rawURL, Body: body})
+	keep.Body = body
+	if o.Complete != nil && !o.Complete(v) {
+		keep.TTL = o.IncompleteTTL
 	}
+	c.save(path, keep)
 	return v, nil
 }
 
+// warn passes on each message once, since a command makes several requests that
+// fail for the same reason.
+func (c *Client) warn(message string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.warned[message] {
+		c.warned[message] = true
+		c.cfg.Warn(message)
+	}
+}
+
+func notFound(rawURL string) error { return fmt.Errorf("%s: %w", rawURL, ErrNotFound) }
+
+// save keeps e, unless it has no TTL or there is no cache. The cache only saves
+// time, so a failure to write it is not an error.
+func (c *Client) save(path string, e entry) {
+	if path == "" || e.TTL == 0 {
+		return
+	}
+	e.SavedAt = c.cfg.Now()
+	_ = writeCache(path, e)
+}
+
+// cachePath returns the file for the response of rawURL, or "" without a cache.
 func (c *Client) cachePath(rawURL string) string {
+	if c.cfg.CacheDir == "" {
+		return ""
+	}
 	sum := sha256.Sum256([]byte(rawURL))
 	return filepath.Join(c.cfg.CacheDir, hex.EncodeToString(sum[:])+".json")
 }
@@ -161,7 +216,7 @@ func writeCache(path string, e entry) error {
 		return err
 	}
 	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
 	tmp, err := os.CreateTemp(dir, "*.tmp")
@@ -200,7 +255,7 @@ func (c *Client) download(ctx context.Context, rawURL string) ([]byte, error) {
 		case status == http.StatusOK:
 			return body, nil
 		case status == http.StatusNotFound:
-			return nil, fmt.Errorf("%s: %w", rawURL, ErrNotFound)
+			return nil, notFound(rawURL)
 		case status == http.StatusTooManyRequests:
 			wait := c.retryAfter(header)
 			if attempt == maxAttempts || wait > maxRetryAfter {

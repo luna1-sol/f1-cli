@@ -209,3 +209,62 @@ func TestBuildPaceExcludesLastSafetyCarLap(t *testing.T) {
 		t.Errorf("clean laps of the follower = %v", got)
 	}
 }
+
+// The restart of the Dutch Grand Prix of 2026 took an extra formation lap.
+func TestBuildPaceDutchGrandPrix2026(t *testing.T) {
+	p, err := BuildPace(f1api.Driver{DriverNumber: 12, NameAcronym: "ANT"}, f1api.Driver{DriverNumber: 10, NameAcronym: "GAS"},
+		load[f1api.Lap](t, "laps-11353"), load[f1api.Pit](t, "pit-11353"), nil, load[f1api.RaceControlMessage](t, "rc-11353"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first := p.A.CleanLaps[0]; first.Lap != 6 {
+		t.Errorf("first clean lap = %+v, want lap 6", first)
+	}
+	if len(p.A.CleanLaps) != 59 || len(p.B.CleanLaps) != 57 || !near(p.A.Mean, 76.186) || !near(p.B.Mean, 78.172) {
+		t.Errorf("ANT %d laps, mean %.3f; GAS %d laps, mean %.3f", len(p.A.CleanLaps), p.A.Mean, len(p.B.CleanLaps), p.B.Mean)
+	}
+	if p.CommonLaps != 51 || !near(*p.MeanDelta, -2.051) {
+		t.Errorf("%d common laps, mean delta %.3f", p.CommonLaps, *p.MeanDelta)
+	}
+}
+
+func cleanLapsWith(t *testing.T, messages ...f1api.RaceControlMessage) []int {
+	t.Helper()
+	p, err := BuildPace(f1api.Driver{DriverNumber: 1}, f1api.Driver{DriverNumber: 2},
+		append(minuteLaps(1, 8), minuteLaps(2, 8)...), nil, nil, messages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return cleanLapNumbers(p.A)
+}
+
+func seconds(m f1api.RaceControlMessage, s int) f1api.RaceControlMessage {
+	m.Date = m.Date.Add(time.Duration(s) * time.Second)
+	return m
+}
+
+// Racing resumes several seconds after the message.
+func TestBuildPaceExcludesLapStartedAsVSCEnds(t *testing.T) {
+	deployed := seconds(message(2, 3, "SafetyCar", "", "VSC DEPLOYED"), 10)
+	for second, want := range map[int][]int{
+		50: {2, 5, 6, 7, 8}, // lap 4 starts 10 seconds after the message
+		40: {2, 4, 5, 6, 7, 8},
+	} {
+		ending := seconds(message(2, 3, "SafetyCar", "", "VSC ENDING"), second)
+		if got := cleanLapsWith(t, deployed, ending); !slices.Equal(got, want) {
+			t.Errorf("ending %d seconds into lap 3: clean laps %v, want %v", second, got, want)
+		}
+	}
+}
+
+// A wet race can begin with formation laps that count as race laps.
+func TestBuildPaceExcludesFormationLaps(t *testing.T) {
+	start := seconds(message(2, 3, "Other", "", "STANDING START"), 30)
+	if got := cleanLapsWith(t, start); !slices.Equal(got, []int{2, 5, 6, 7, 8}) {
+		t.Errorf("clean laps = %v, want laps 3 and 4 left out", got)
+	}
+	noted := seconds(message(5, 6, "Other", "", "INCIDENT INVOLVING CAR 4 (NOR) NOTED - STANDING START PROCEDURE"), 30)
+	if got := cleanLapsWith(t, noted); len(got) != 7 {
+		t.Errorf("clean laps = %v, want all but the first", got)
+	}
+}

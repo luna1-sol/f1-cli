@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"math"
 	"slices"
-	"strconv"
 	"strings"
 
 	"f1-cli/internal/analysis"
@@ -13,9 +12,6 @@ import (
 
 // Pace compares the lap times of two drivers.
 func Pace(r f1api.Race, p analysis.Pace, st Style) string {
-	if st.Width < minColorWidth {
-		st.Color = false
-	}
 	a, b := p.A, p.B
 	out := lines(st, title(r, "ペース比較"), "")
 	out += Table([][]string{
@@ -76,23 +72,21 @@ func sentence(st Style, first, second string) string {
 	return lines(st, strings.TrimRight(first, " "), "  "+second)
 }
 
-const (
-	maxHalfChart = 30
-	// chartMargin is the width of the lap, the middle and the time difference.
-	chartMargin = 14
-)
+const maxHalfChart = 30
 
 // deltaChart draws the difference on each lap as a bar that grows from the
 // middle towards the faster driver.
 func deltaChart(p analysis.Pace, st Style) string {
-	half := min(max((st.Width-chartMargin)/2, 1), maxHalfChart)
-
 	// A single slow lap must not flatten the rest, so the longest tenth of the
 	// bars may be cut off. The numbers are always exact.
 	var sizes []float64
+	number := 0 // the width of the longest number
 	for _, d := range p.Deltas {
 		sizes = append(sizes, math.Abs(d.Delta))
+		number = max(number, len(fmt.Sprintf("%+.3f", d.Delta)))
 	}
+	margin := len("123  |  ") - 1 + number
+	half := min(max((st.Width-margin)/2, 1), maxHalfChart)
 	slices.Sort(sizes)
 	full := sizes[(len(sizes)-1)*9/10]
 	if full == 0 {
@@ -111,8 +105,8 @@ func deltaChart(p analysis.Pace, st Style) string {
 		if d.Delta < 0 {
 			before, after = space+bar, strings.Repeat(" ", half)
 		}
-		out = append(out, fmt.Sprintf("%3s  %s|%s %+7.3f",
-			strconv.Itoa(d.Lap), Paint(before, p.A.Colour, st), Paint(after, p.B.Colour, st), d.Delta))
+		out = append(out, fmt.Sprintf("%3d  %s|%s %+*.3f",
+			d.Lap, Paint(before, p.A.Colour, st), Paint(after, p.B.Colour, st), number, d.Delta))
 	}
 	return lines(st, out...)
 }

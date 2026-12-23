@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/text/width"
 
@@ -29,6 +30,15 @@ func JST(t time.Time) string {
 	return fmt.Sprintf("%s(%s) %s", t.Format("2006/01/02"), weekdays[t.Weekday()], t.Format("15:04"))
 }
 
+// day formats a date such as 2026-12-06 like JST does.
+func day(date string) string {
+	t, err := time.Parse(time.DateOnly, date)
+	if err != nil {
+		return date
+	}
+	return fmt.Sprintf("%s(%s)", t.Format("2006/01/02"), weekdays[t.Weekday()])
+}
+
 // LapTime formats a duration as minutes, seconds and milliseconds.
 func LapTime(seconds float64) string {
 	ms := int(math.Round(seconds * 1000))
@@ -36,6 +46,8 @@ func LapTime(seconds float64) string {
 }
 
 var escapes = regexp.MustCompile(`\x1b\[[0-9;]*m`)
+
+const reset = "\x1b[0m"
 
 // Width returns the number of terminal columns that s takes up.
 func Width(s string) int {
@@ -54,7 +66,8 @@ func runeWidth(r rune) int {
 	return 1
 }
 
-// fit shortens s, which must have no escape sequences, to at most columns.
+// fit shortens s to at most columns. It leaves escape sequences whole and ends
+// any colour that is on where it cuts.
 func fit(s string, columns int) string {
 	if Width(s) <= columns {
 		return s
@@ -65,11 +78,23 @@ func fit(s string, columns int) string {
 	}
 	var b strings.Builder
 	left := columns - len(mark)
-	for _, r := range s {
+	painted := false
+	for s != "" {
+		if code := escapes.FindStringIndex(s); code != nil && code[0] == 0 {
+			b.WriteString(s[:code[1]])
+			painted = s[:code[1]] != reset
+			s = s[code[1]:]
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s)
 		if left -= runeWidth(r); left < 0 {
 			break
 		}
-		b.WriteRune(r)
+		b.WriteString(s[:size])
+		s = s[size:]
+	}
+	if painted {
+		b.WriteString(reset)
 	}
 	return b.String() + mark
 }
@@ -90,7 +115,7 @@ func Paint(s, hex string, st Style) string {
 	if !st.Color || !ok {
 		return s
 	}
-	return fmt.Sprintf("\x1b[38;5;%dm%s\x1b[0m", c, s)
+	return fmt.Sprintf("\x1b[38;5;%dm%s%s", c, s, reset)
 }
 
 // paletteColour returns the closest colour in the 6x6x6 cube of the

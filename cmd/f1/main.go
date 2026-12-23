@@ -37,10 +37,12 @@ func main() {
 	}))
 }
 
+// cacheDir returns the folder for saved data, or "" to save none. It does not
+// fall back to the shared temporary folder, where other users could plant data.
 func cacheDir() string {
 	base, err := os.UserCacheDir()
 	if err != nil {
-		base = os.TempDir()
+		return ""
 	}
 	return filepath.Join(base, "f1-cli")
 }

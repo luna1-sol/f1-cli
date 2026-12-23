@@ -34,6 +34,11 @@ func TestNeutralPeriods(t *testing.T) {
 		"rc-7787":               "SC 1-3, SC 7-8, RED 8-9, VSC 18-19, SC 54-55, RED 55-56, RED 57-58",
 		"rc-9149":               "SC 16-21, VSC 64-64, RED 64-66",
 		"rc-9636":               "VSC 28-28, SC 30-32, RED 32-33, SC 39-42",
+		// Since 2026, red flags are plain messages without a flag.
+		"rc-11299": "SC 60-65, SC 66-68, RED 68-70",
+		"rc-11353": "RED 2-4, VSC 55-57, VSC 70-70",
+		"rc-11361": "SC 3-3, RED 3-5, VSC 28-29",
+		"rc-11404": "VSC 7-8, SC 44-45, RED 45-46, SC 59-62",
 	} {
 		if got := summary(NeutralPeriods(load[f1api.RaceControlMessage](t, file))); got != want {
 			t.Errorf("%s:\n got %s\nwant %s", file, got, want)
@@ -59,11 +64,12 @@ func TestNeutralPeriodsEdges(t *testing.T) {
 		want     string
 	}{
 		"a later safety car does not stretch a red flag": {[]f1api.RaceControlMessage{red, deployed, flag}, "RED 10-10, SC 20-22"},
-		"out of order":         {[]f1api.RaceControlMessage{flag, deployed}, "SC 20-22"},
-		"message without lap":  {[]f1api.RaceControlMessage{deployed, noLap, flag}, "SC 20-20"},
-		"no chequered flag":    {[]f1api.RaceControlMessage{deployed}, "SC 20-20"},
-		"nothing after finish": {[]f1api.RaceControlMessage{flag, message(50, 22, "Flag", "RED", "RED FLAG")}, ""},
-		"no messages":          {nil, ""},
+		"out of order":          {[]f1api.RaceControlMessage{flag, deployed}, "SC 20-22"},
+		"message without lap":   {[]f1api.RaceControlMessage{deployed, noLap, flag}, "SC 20-20"},
+		"no chequered flag":     {[]f1api.RaceControlMessage{deployed}, "SC 20-20"},
+		"nothing after finish":  {[]f1api.RaceControlMessage{flag, message(50, 22, "Flag", "RED", "RED FLAG")}, ""},
+		"no messages":           {nil, ""},
+		"red flag infringement": {[]f1api.RaceControlMessage{message(0, 5, "Other", "", "INCIDENT INVOLVING CAR 6 (HAD) NOTED - RED FLAG INFRINGEMENT"), flag}, ""},
 	} {
 		if got := summary(NeutralPeriods(tt.messages)); got != tt.want {
 			t.Errorf("%s: got %q, want %q", name, got, tt.want)

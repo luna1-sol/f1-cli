@@ -15,6 +15,8 @@ const (
 	firstOpenF1Season = 2023
 	// maxStartGap is how far the two APIs may disagree about a race's start.
 	maxStartGap = 36 * time.Hour
+	// missingTTL is how long to believe that an old race lacks some data.
+	missingTTL = 30 * 24 * time.Hour
 )
 
 // Session identifies a race on OpenF1.
@@ -144,7 +146,7 @@ func (o *OpenF1) Laps(ctx context.Context, s Session) ([]Lap, error) {
 // Pits returns the pit lane visits of every driver. It returns none for races
 // where the API lacks them, such as Australia 2023.
 func (o *OpenF1) Pits(ctx context.Context, s Session) ([]Pit, error) {
-	pits, err := getSession[Pit](ctx, o, s, "pit")
+	pits, err := getSession[Pit](ctx, o, s, "pit", min(o.ttl(s), missingTTL))
 	if errors.Is(err, fetch.ErrNotFound) {
 		return nil, nil
 	}
@@ -163,7 +165,7 @@ func (o *OpenF1) Results(ctx context.Context, s Session) ([]SessionResult, error
 
 // sessionData returns the rows of an endpoint that every race should have.
 func sessionData[T any](ctx context.Context, o *OpenF1, s Session, endpoint string) ([]T, error) {
-	rows, err := getSession[T](ctx, o, s, endpoint)
+	rows, err := getSession[T](ctx, o, s, endpoint, 0)
 	if !errors.Is(err, fetch.ErrNotFound) {
 		return rows, err
 	}
@@ -173,11 +175,12 @@ func sessionData[T any](ctx context.Context, o *OpenF1, s Session, endpoint stri
 	return nil, notPublished()
 }
 
-func getSession[T any](ctx context.Context, o *OpenF1, s Session, endpoint string) ([]T, error) {
+func getSession[T any](ctx context.Context, o *OpenF1, s Session, endpoint string, incompleteTTL time.Duration) ([]T, error) {
 	url := fmt.Sprintf("%s/%s?session_key=%d", openF1URL, endpoint, s.SessionKey)
 	return fetch.GetJSON(ctx, o.client, url, fetch.Options[[]T]{
-		TTL:      o.ttl(s),
-		Complete: func(rows []T) bool { return len(rows) > 0 },
+		TTL:           o.ttl(s),
+		Complete:      func(rows []T) bool { return len(rows) > 0 },
+		IncompleteTTL: incompleteTTL,
 	})
 }
 

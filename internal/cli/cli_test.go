@@ -2,7 +2,10 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -249,4 +252,31 @@ func TestPaceErrors(t *testing.T) {
 	run(t, setup{}, "pace", "VER", "ver").wantError(t, 2, "同じ選手")
 	run(t, setup{}, "pace", "VER", "XXX").wantError(t, 1, "XXX", "PIA")
 	run(t, setup{}, "pace", "VER", "LIN").wantError(t, 1, "LIN", "比較できる周がありません")
+}
+
+// offline fails every request.
+type offline struct{}
+
+func (offline) RoundTrip(*http.Request) (*http.Response, error) { return nil, errors.New("offline") }
+
+func TestCachedRaceOfflineInTheNewYear(t *testing.T) {
+	dir := t.TempDir()
+	client := func(now string, transport http.RoundTripper) *fetch.Client {
+		day, err := time.Parse(time.DateOnly, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fetch.New(fetch.Config{
+			CacheDir: dir, Transport: transport, Now: func() time.Time { return day },
+			Sleep: func(context.Context, time.Duration) error { return nil },
+		})
+	}
+	run(t, setup{client: client("2026-12-23", new(testapi.API))}, "strategy", "abu", "dhabi").wantOK(t)
+
+	r := run(t, setup{now: "2027-01-10", client: client("2027-01-10", offline{})}, "strategy", "abu", "dhabi")
+	if r.code != 0 || !strings.Contains(r.stdout, "Abu Dhabi Grand Prix 2026") || !strings.Contains(r.stderr, "2027年") {
+		t.Errorf("exit %d, stdout %.60q, stderr %q", r.code, r.stdout, r.stderr)
+	}
+	// Without any saved calendar, the connection is the problem to report.
+	run(t, setup{client: fetch.New(fetch.Config{CacheDir: t.TempDir(), Transport: offline{}})}, "result").wantError(t, 1, "接続できません")
 }

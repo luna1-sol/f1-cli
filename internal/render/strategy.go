@@ -43,15 +43,8 @@ func tyreOf(compound string) tyre {
 // strategyMargin is the width of the position and code before each bar.
 const strategyMargin = 9
 
-// minColorWidth is the width below which lines may have to be cut, which would
-// break colour codes.
-const minColorWidth = 20
-
 // Strategy draws the tyre stints of every driver as bars.
 func Strategy(r f1api.Race, s analysis.Strategy, st Style) string {
-	if st.Width < minColorWidth {
-		st.Color = false
-	}
 	scale := lapScale{laps: max(s.TotalLaps, 1), columns: max(st.Width-strategyMargin, 1)}
 	out := []string{title(r, fmt.Sprintf("タイヤ戦略(%d周)", s.TotalLaps)), ""}
 	used := map[string]bool{}
@@ -137,7 +130,7 @@ func (t tyre) draw(laps, columns int, st Style) string {
 	if t.white {
 		text = 231
 	}
-	return fmt.Sprintf("\x1b[48;5;%d;38;5;%dm%s%s\x1b[0m", background, text, label, strings.Repeat(" ", rest))
+	return fmt.Sprintf("\x1b[48;5;%d;38;5;%dm%s%s%s", background, text, label, strings.Repeat(" ", rest), reset)
 }
 
 // neutralRow marks the laps of safety cars and red flags below the bars.

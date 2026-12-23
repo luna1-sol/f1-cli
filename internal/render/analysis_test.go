@@ -189,3 +189,20 @@ func TestPaceWidths(t *testing.T) {
 		}
 	}
 }
+
+func TestPaceChartWithLargeGap(t *testing.T) {
+	mean := -50.0
+	p := analysis.Pace{
+		A: analysis.DriverPace{Code: "AAA", Colour: "4781D7"}, B: analysis.DriverPace{Code: "BBB", Colour: "FF8000"},
+		CommonLaps: 2, MeanDelta: &mean,
+		Deltas: []analysis.LapDelta{{Lap: 7, Delta: -100.123}, {Lap: 8, Delta: 0.5}},
+	}
+	for _, color := range []bool{false, true} {
+		for _, width := range []int{20, 40, 60} {
+			line := row(t, Pace(abuDhabi, p, Style{Width: width, Color: color}), "-100.123")
+			if Width(line) > width || strings.Count(line, "\x1b[38") != strings.Count(line, "\x1b[0m") {
+				t.Errorf("width %d: %q", width, line)
+			}
+		}
+	}
+}

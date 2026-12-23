@@ -47,13 +47,14 @@ func NeutralPeriods(messages []f1api.RaceControlMessage) []NeutralPeriod {
 			lap = *m.LapNumber
 		}
 		if current != nil && current.Kind == RedFlag {
-			if containsAny(m.Message, "RESUME", "STANDING START", "ROLLING START", "SAFETY CAR WILL") {
+			if containsAny(m.Message, "RESUME", "STANDING START", "ROLLING START", "SAFETY CAR WILL", "EXTRA FORMATION LAP") {
 				extend(m.Date)
 				continue
 			}
 			// Nothing announces that racing is back to normal, so the period
-			// ends when the race has moved on.
-			if lap > max(current.EndLap, current.StartLap+1) {
+			// ends when the race has moved on without another message about the
+			// restart. That may take a lap, for an extra formation lap.
+			if lap > current.EndLap+1 {
 				finish()
 			}
 		}
@@ -61,7 +62,9 @@ func NeutralPeriods(messages []f1api.RaceControlMessage) []NeutralPeriod {
 		kind := opens(m)
 		if finished := isFlag(m, "CHEQUERED"); finished || kind != "" {
 			if current != nil {
-				extend(m.Date)
+				if current.Kind != RedFlag { // which ended with its last message
+					extend(m.Date)
+				}
 				finish()
 			}
 			if finished {
@@ -84,7 +87,7 @@ func NeutralPeriods(messages []f1api.RaceControlMessage) []NeutralPeriod {
 // opens returns the kind of period that m starts, or "".
 func opens(m f1api.RaceControlMessage) string {
 	switch {
-	case isFlag(m, "RED"):
+	case isFlag(m, "RED"), strings.HasPrefix(m.Message, "RED FLAG - RACE SUSPENDED"): // the latter since 2026
 		return RedFlag
 	case m.Category != "SafetyCar" || !strings.Contains(m.Message, "DEPLOYED"):
 		return ""
