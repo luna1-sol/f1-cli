@@ -69,10 +69,19 @@ func TestRaceSessionBefore2023(t *testing.T) {
 func TestUnpublishedData(t *testing.T) {
 	now := at("2026-12-23")
 	o := NewOpenF1(new(testapi.API).Client(t, now), now)
-	_, err := o.Stints(t.Context(), Session{SessionKey: 1})
+	_, err := o.Stints(t.Context(), Session{SessionKey: 1, DateStart: now().Add(-4 * time.Hour)})
 	var ce *clierr.Error
 	if !errors.As(err, &ce) || !strings.Contains(ce.Message, "まだ公開されていません") {
 		t.Errorf("error = %v", err)
+	}
+	// Data that is still missing long after the race will not appear.
+	_, err = o.Stints(t.Context(), Session{SessionKey: 1, DateStart: now().AddDate(-1, 0, 0)})
+	if !errors.As(err, &ce) || !strings.Contains(ce.Message, "データがありません") {
+		t.Errorf("error = %v", err)
+	}
+	// OpenF1 lacks the pit stops of some races, which are not essential.
+	if pits, err := o.Pits(t.Context(), Session{SessionKey: 1}); err != nil || len(pits) != 0 {
+		t.Errorf("pits = %v, %v; want none", pits, err)
 	}
 	j := NewJolpica(new(testapi.API).Client(t, now), now)
 	if _, err = j.Results(t.Context(), Race{Season: 2026, Round: 24}); !errors.As(err, &ce) || !strings.Contains(ce.Message, "まだ公開されていません") {

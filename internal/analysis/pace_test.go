@@ -3,6 +3,7 @@ package analysis
 import (
 	"errors"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -132,5 +133,54 @@ func TestFindDriver(t *testing.T) {
 	var ce *clierr.Error
 	if !errors.As(err, &ce) || !strings.Contains(ce.Hint, "VER") || !strings.Contains(ce.Hint, "LIN") {
 		t.Errorf("error = %v", err)
+	}
+}
+
+// minuteLaps returns laps of one minute each, starting at 12:00.
+func minuteLaps(driver, count int) []f1api.Lap {
+	seconds := 60.0
+	var laps []f1api.Lap
+	for n := 1; n <= count; n++ {
+		start := time.Date(2026, 1, 1, 12, n-1, 0, 0, time.UTC)
+		laps = append(laps, f1api.Lap{DriverNumber: driver, LapNumber: n, DateStart: &start, LapDuration: &seconds})
+	}
+	return laps
+}
+
+func cleanLapNumbers(p DriverPace) (numbers []int) {
+	for _, l := range p.CleanLaps {
+		numbers = append(numbers, l.Lap)
+	}
+	return numbers
+}
+
+// The lap after the last message about a restart still includes the grid.
+func TestBuildPaceExcludesRestartLap(t *testing.T) {
+	red := message(3, 4, "Flag", "RED", "RED FLAG")
+	restart := message(4, 5, "Other", "", "STANDING START PROCEDURE")
+	red.Date, restart.Date = red.Date.Add(30*time.Second), restart.Date.Add(30*time.Second)
+	p, err := BuildPace(f1api.Driver{DriverNumber: 1}, f1api.Driver{DriverNumber: 2},
+		append(minuteLaps(1, 8), minuteLaps(2, 8)...), nil, nil, []f1api.RaceControlMessage{red, restart})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cleanLapNumbers(p.A); !slices.Equal(got, []int{2, 3, 7, 8}) || p.A.Excluded.Neutral != 3 {
+		t.Errorf("clean laps %v, %d neutral; want laps 4 to 6 left out", got, p.A.Excluded.Neutral)
+	}
+}
+
+// Some races have no pit data, but the lap out of the pits is still marked.
+func TestBuildPaceWithoutPitData(t *testing.T) {
+	laps := append(minuteLaps(1, 8), minuteLaps(2, 8)...)
+	laps[4].IsPitOutLap = true // driver 1, lap 5
+	p, err := BuildPace(f1api.Driver{DriverNumber: 1}, f1api.Driver{DriverNumber: 2}, laps, nil, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cleanLapNumbers(p.A); !slices.Equal(got, []int{2, 3, 6, 7, 8}) || p.A.Excluded.Pit != 2 {
+		t.Errorf("clean laps %v, %d in the pits; want laps 4 and 5 left out", got, p.A.Excluded.Pit)
+	}
+	if got := len(p.B.CleanLaps); got != 7 {
+		t.Errorf("driver 2 has %d clean laps, want 7", got)
 	}
 }

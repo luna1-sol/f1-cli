@@ -141,9 +141,14 @@ func (o *OpenF1) Laps(ctx context.Context, s Session) ([]Lap, error) {
 	return sessionData[Lap](ctx, o, s, "laps")
 }
 
-// Pits returns the pit lane visits of every driver.
+// Pits returns the pit lane visits of every driver. It returns none for races
+// where the API lacks them, such as Australia 2023.
 func (o *OpenF1) Pits(ctx context.Context, s Session) ([]Pit, error) {
-	return sessionData[Pit](ctx, o, s, "pit")
+	pits, err := getSession[Pit](ctx, o, s, "pit")
+	if errors.Is(err, fetch.ErrNotFound) {
+		return nil, nil
+	}
+	return pits, err
 }
 
 // RaceControl returns the messages from race control.
@@ -156,14 +161,26 @@ func (o *OpenF1) Results(ctx context.Context, s Session) ([]SessionResult, error
 	return sessionData[SessionResult](ctx, o, s, "session_result")
 }
 
+// sessionData returns the rows of an endpoint that every race should have.
 func sessionData[T any](ctx context.Context, o *OpenF1, s Session, endpoint string) ([]T, error) {
+	rows, err := getSession[T](ctx, o, s, endpoint)
+	if !errors.Is(err, fetch.ErrNotFound) {
+		return rows, err
+	}
+	if o.ttl(s) == fetch.Forever {
+		return nil, clierr.New("OpenF1 にはこのレースのデータがありません", "結果は f1 result で確認できます")
+	}
+	return nil, notPublished()
+}
+
+func getSession[T any](ctx context.Context, o *OpenF1, s Session, endpoint string) ([]T, error) {
 	url := fmt.Sprintf("%s/%s?session_key=%d", openF1URL, endpoint, s.SessionKey)
-	rows, err := fetch.GetJSON(ctx, o.client, url, fetch.Options[[]T]{
-		TTL:      dataTTL(s.DateStart.Add(raceDuration), o.now()),
+	return fetch.GetJSON(ctx, o.client, url, fetch.Options[[]T]{
+		TTL:      o.ttl(s),
 		Complete: func(rows []T) bool { return len(rows) > 0 },
 	})
-	if errors.Is(err, fetch.ErrNotFound) {
-		return nil, notPublished()
-	}
-	return rows, err
+}
+
+func (o *OpenF1) ttl(s Session) time.Duration {
+	return dataTTL(s.DateStart.Add(raceDuration), o.now())
 }

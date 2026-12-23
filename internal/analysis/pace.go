@@ -122,12 +122,21 @@ func driverPace(d f1api.Driver, laps []f1api.Lap, pits []f1api.Pit, stints []f1a
 			pitLaps[pit.LapNumber] = true
 		}
 	}
+	var own []f1api.Lap
 	lastLap := 0
 	for _, l := range laps {
 		if l.DriverNumber != d.DriverNumber {
 			continue
 		}
+		own = append(own, l)
 		lastLap = max(lastLap, l.LapNumber)
+		if l.IsPitOutLap {
+			// Pit data is missing for some races, so also infer the lap in.
+			pitLaps[l.LapNumber-1] = true
+		}
+	}
+	restarts := restartLaps(own, neutral)
+	for _, l := range own {
 		switch {
 		case l.LapNumber == 1:
 			p.Excluded.Lap1++
@@ -135,7 +144,7 @@ func driverPace(d f1api.Driver, laps []f1api.Lap, pits []f1api.Pit, stints []f1a
 			p.Excluded.NoTime++
 		case l.IsPitOutLap || pitLaps[l.LapNumber]:
 			p.Excluded.Pit++
-		case isNeutral(l, neutral):
+		case restarts[l.LapNumber] || isNeutral(l, neutral):
 			p.Excluded.Neutral++
 		default:
 			p.CleanLaps = append(p.CleanLaps, CleanLap{Lap: l.LapNumber, Seconds: *l.LapDuration})
@@ -156,6 +165,26 @@ func driverPace(d f1api.Driver, laps []f1api.Lap, pits []f1api.Pit, stints []f1a
 		p.Stints = append(p.Stints, stint)
 	}
 	return p
+}
+
+// restartLaps returns the first lap that starts after each red flag. Race
+// control's last message comes before the cars are back on the grid, so this
+// lap is as slow as the first of the race.
+func restartLaps(laps []f1api.Lap, periods []NeutralPeriod) map[int]bool {
+	restarts := map[int]bool{}
+	for _, p := range periods {
+		if p.Kind != RedFlag {
+			continue
+		}
+		first := 0
+		for _, l := range laps {
+			if l.DateStart != nil && !l.DateStart.Before(p.EndDate) && (first == 0 || l.LapNumber < first) {
+				first = l.LapNumber
+			}
+		}
+		restarts[first] = true
+	}
+	return restarts
 }
 
 // isNeutral reports whether the lap overlaps a neutral period. It compares
