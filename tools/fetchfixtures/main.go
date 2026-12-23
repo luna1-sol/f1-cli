@@ -35,12 +35,11 @@ func main() {
 		{"rc-11353", openF1 + "race_control?session_key=11353"},
 		{"rc-11361", openF1 + "race_control?session_key=11361"},
 		{"rc-11404", openF1 + "race_control?session_key=11404"},
-		{"pit-11353", openF1 + "pit?session_key=11353"},
 		{"laps-11353", openF1 + "laps?session_key=11353"},
 		{"results-2023-18", jolpica + "2023/18/results.json?limit=100"},
 		{"results-2024-14", jolpica + "2024/14/results.json?limit=100"},
 	}
-	for _, e := range []string{"drivers", "stints", "pit", "race_control", "session_result", "laps"} {
+	for _, e := range []string{"drivers", "stints", "race_control", "session_result", "laps"} {
 		files = append(files, struct{ name, url string }{"abudhabi-" + e, openF1 + e + "?session_key=11436"})
 	}
 	for _, f := range files {
@@ -86,7 +85,7 @@ func save(name, url string) error {
 // lapDrivers limits the largest responses to the drivers used by the tests.
 var lapDrivers = map[string][]int{
 	"abudhabi-laps": {3, 81, 41},
-	"laps-11353":    {12, 10},
+	"laps-11353":    {12, 10, 18},
 }
 
 func keepDrivers(body []byte, numbers []int) ([]byte, error) {

@@ -12,11 +12,16 @@ import (
 	"f1-cli/internal/fetch"
 )
 
-const jolpicaURL = "https://api.jolpi.ca/ergast/f1"
+const (
+	jolpicaURL = "https://api.jolpi.ca/ergast/f1"
+	// firstTeamSeason is the first year with a teams' championship.
+	firstTeamSeason = 1958
+)
 
 // ResultRow is one classified driver of a race.
 type ResultRow struct {
-	// Position is a number, or a letter such as R for a retired driver.
+	// Position is a number, or a letter such as R for a retired driver and D
+	// for a disqualified one.
 	Position string `json:"position"`
 	Code     string `json:"code"`
 	Name     string `json:"name"`
@@ -32,18 +37,14 @@ type ResultRow struct {
 	Points float64 `json:"points"`
 }
 
-// Disqualified reports whether the driver was disqualified. The API may still
-// give such drivers a position and a time.
-func (r ResultRow) Disqualified() bool { return r.Status == "Disqualified" }
-
 // StandingRow is a driver or a team in a championship.
 type StandingRow struct {
-	Position int     `json:"position"` // 0 if unclassified
-	Name     string  `json:"name"`
-	Code     *string `json:"code"`
-	Team     *string `json:"team"`
-	Points   float64 `json:"points"`
-	Wins     int     `json:"wins"`
+	Position int      `json:"position"` // 0 if unclassified
+	Name     string   `json:"name"`
+	Code     *string  `json:"code"`
+	Teams    []string `json:"teams"` // nil for a team; in the API's order
+	Points   float64  `json:"points"`
+	Wins     int      `json:"wins"`
 }
 
 // Jolpica is a client of the Jolpica (formerly Ergast) API.
@@ -153,15 +154,19 @@ func (j *Jolpica) get(ctx context.Context, path string, offset int, o fetch.Opti
 	return fetch.GetJSON(ctx, j.client, url, o)
 }
 
-// Calendar returns the races of a season, or none if it has no calendar yet.
+// Calendar returns the races of a season, or none if the season has not begun
+// and has no calendar yet.
 func (j *Jolpica) Calendar(ctx context.Context, year int) ([]Race, error) {
 	res, err := j.get(ctx, fmt.Sprintf("/%d/races", year), 0, fetch.Options[jolpicaResponse]{
 		TTL:           yearTTL(year, j.now()),
 		Complete:      func(r jolpicaResponse) bool { return len(r.MRData.RaceTable.Races) > 0 },
-		IncompleteTTL: seasonTTL,
+		IncompleteTTL: emptyTTL(year, j.now()),
 	})
 	if err != nil && !errors.Is(err, fetch.ErrNotFound) {
 		return nil, err
+	}
+	if len(res.MRData.RaceTable.Races) == 0 && begun(year, j.now()) {
+		return nil, unavailable(year, "日程")
 	}
 	races := []Race{}
 	for _, r := range res.MRData.RaceTable.Races {
@@ -231,9 +236,13 @@ func (j *Jolpica) Results(ctx context.Context, race Race) ([]ResultRow, error) {
 			if x.Time != nil && x.Time.Time != "" {
 				row.Time = &x.Time.Time
 			}
+			if row.Status == "Disqualified" {
+				// The API may still give a place and a time.
+				row.Position, row.Time = "D", nil
+			}
 			// Old races have a status such as "+1 Lap" instead of a time.
 			finished := row.Time != nil || row.Status == "Lapped" || strings.HasPrefix(row.Status, "+")
-			if behind := atoi(r.Results[0].Laps) - row.Laps; finished && behind > 0 && !row.Disqualified() {
+			if behind := atoi(r.Results[0].Laps) - row.Laps; finished && behind > 0 {
 				// The API's gap ignores the laps the driver is behind.
 				row.LapsBehind, row.Time = behind, nil
 			}
@@ -260,8 +269,8 @@ func (j *Jolpica) DriverStandings(ctx context.Context, year int) ([]StandingRow,
 		if s.Driver.Code != "" {
 			row.Code = &s.Driver.Code
 		}
-		if n := len(s.Constructors); n > 0 {
-			row.Team = &s.Constructors[n-1].Name // the driver's latest team
+		for _, c := range s.Constructors {
+			row.Teams = append(row.Teams, c.Name)
 		}
 		rows = append(rows, row)
 	}
@@ -269,8 +278,11 @@ func (j *Jolpica) DriverStandings(ctx context.Context, year int) ([]StandingRow,
 }
 
 // ConstructorStandings returns the teams' championship of a season, or no rows
-// before its first race and before the championship began in 1958.
+// before its first race and for years without that championship.
 func (j *Jolpica) ConstructorStandings(ctx context.Context, year int) ([]StandingRow, error) {
+	if year < firstTeamSeason {
+		return []StandingRow{}, nil
+	}
 	standings, err := j.standings(ctx, year, "constructorstandings")
 	if err != nil {
 		return nil, err
@@ -284,15 +296,15 @@ func (j *Jolpica) ConstructorStandings(ctx context.Context, year int) ([]Standin
 	return rows, nil
 }
 
-// standings returns every row of a championship. Some seasons in the 1950s had
-// more drivers than fit on one page.
+// standings returns every row of a championship, or none before the first race.
+// Some seasons in the 1950s had more drivers than fit on one page.
 func (j *Jolpica) standings(ctx context.Context, year int, kind string) ([]jolpicaStanding, error) {
 	var rows []jolpicaStanding
 	for {
 		res, err := j.get(ctx, fmt.Sprintf("/%d/%s", year, kind), len(rows), fetch.Options[jolpicaResponse]{
 			TTL:           yearTTL(year, j.now()),
 			Complete:      func(r jolpicaResponse) bool { return len(r.MRData.StandingsTable.StandingsLists) > 0 },
-			IncompleteTTL: seasonTTL,
+			IncompleteTTL: emptyTTL(year, j.now()),
 		})
 		if err != nil && !errors.Is(err, fetch.ErrNotFound) {
 			return nil, err
@@ -303,13 +315,26 @@ func (j *Jolpica) standings(ctx context.Context, year int, kind string) ([]jolpi
 			rows = append(rows, list.ConstructorStandings...)
 		}
 		if len(rows) == before || len(rows) >= atoi(res.MRData.Total) {
-			return rows, nil
+			break
 		}
 	}
+	if len(rows) > 0 || !begun(year, j.now()) {
+		return rows, nil
+	}
+	races, err := j.Calendar(ctx, year)
+	if err == nil && races[0].Finished(j.now()) {
+		err = unavailable(year, "ランキング")
+	}
+	return nil, err
 }
 
 func (s jolpicaStanding) row() StandingRow {
 	return StandingRow{Position: atoi(s.Position), Points: atof(s.Points), Wins: atoi(s.Wins)}
+}
+
+// unavailable is the error for data about a season that the API should have.
+func unavailable(year int, what string) error {
+	return clierr.New(fmt.Sprintf("%d年の%sを取得できませんでした", year, what), "時間をおいて、もう一度実行してください")
 }
 
 func notPublished() error {

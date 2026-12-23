@@ -80,11 +80,8 @@ func (s lapScale) after(lap int) int {
 
 func strategyRow(row analysis.StrategyRow, scale lapScale, st Style) string {
 	position := row.Status
-	if row.Status == analysis.Finished {
-		position = "-"
-		if row.Position != nil {
-			position = strconv.Itoa(*row.Position)
-		}
+	if row.Status == analysis.Finished && row.Position != nil {
+		position = strconv.Itoa(*row.Position)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%3s %s  ", position, Paint(fmt.Sprintf("%-3s", row.Code), row.Colour, st))

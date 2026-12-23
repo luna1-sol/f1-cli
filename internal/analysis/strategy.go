@@ -12,6 +12,7 @@ const (
 	DidNotFinish = "DNF"
 	DidNotStart  = "DNS"
 	Disqualified = "DSQ"
+	Unclassified = "NC" // finished without a position
 )
 
 const unknownCompound = "UNKNOWN"
@@ -93,6 +94,8 @@ func status(r f1api.SessionResult) string {
 		return DidNotStart
 	case r.DNF:
 		return DidNotFinish
+	case r.Position == nil:
+		return Unclassified
 	default:
 		return Finished
 	}

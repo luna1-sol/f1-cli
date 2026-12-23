@@ -15,7 +15,6 @@ import (
 	"golang.org/x/text/unicode/norm"
 
 	"f1-cli/internal/clierr"
-	"f1-cli/internal/fetch"
 )
 
 // Tokyo is the time zone of everything shown to the user. It is fixed because
@@ -28,6 +27,9 @@ const (
 	settleTime = 24 * time.Hour
 	shortTTL   = 10 * time.Minute
 	seasonTTL  = time.Hour
+	// settledTTL is for data that rarely changes. Now and then, a ruling changes
+	// a result weeks after the race.
+	settledTTL = 30 * 24 * time.Hour
 )
 
 // Race is a Grand Prix weekend.
@@ -56,6 +58,14 @@ func (r Race) Finished(now time.Time) bool {
 	return !now.Before(r.end())
 }
 
+// pending says why there is nothing to show of a race that is not finished.
+func (r Race) pending(now time.Time) string {
+	if r.Start == nil || now.Before(*r.Start) {
+		return fmt.Sprintf("%s %d はまだ開催されていません", r.Name, r.Season)
+	}
+	return fmt.Sprintf("%s %d のデータは、スタートの%d時間後から表示できます", r.Name, r.Season, int(raceDuration.Hours()))
+}
+
 func (r Race) end() time.Time {
 	if r.Start != nil {
 		return r.Start.Add(raceDuration)
@@ -73,19 +83,40 @@ func (r Race) DataTTL(now time.Time) time.Duration {
 }
 
 func dataTTL(end, now time.Time) time.Duration {
-	if now.Sub(end) > settleTime {
-		return fetch.Forever
+	if settled(end, now) {
+		return settledTTL
 	}
 	return shortTTL
 }
 
+// settled reports whether all data about a race that ended at end should be
+// there.
+func settled(end, now time.Time) bool { return now.Sub(end) > settleTime }
+
 // yearTTL returns how long data about a whole season may be cached.
 func yearTTL(year int, now time.Time) time.Duration {
 	if year < CurrentYear(now) {
-		return fetch.Forever
+		return settledTTL
 	}
 	return seasonTTL
 }
+
+// emptyTTL returns how long to remember that there is no data about a season.
+// Once the season has begun, such an answer is not to be trusted.
+func emptyTTL(year int, now time.Time) time.Duration {
+	if begun(year, now) {
+		return 0
+	}
+	return seasonTTL
+}
+
+func begun(year int, now time.Time) bool {
+	current := CurrentYear(now)
+	return year < current || year == current && !OffSeason(now)
+}
+
+// OffSeason reports whether it is a month before the first race of a year.
+func OffSeason(now time.Time) bool { return now.In(Tokyo).Month() < time.March }
 
 // CurrentYear returns the year in Japan.
 func CurrentYear(now time.Time) int { return now.In(Tokyo).Year() }
@@ -93,69 +124,80 @@ func CurrentYear(now time.Time) int { return now.In(Tokyo).Year() }
 // ResolveRace finds the finished race meant by query, which may be a round
 // number or part of the name or place of a race. An empty query means the
 // latest race. Year 0 means the current season, or the previous one if the
-// race has not been held yet. If query also matches races that are still to
-// come, note is called with a message about them.
+// race is not finished yet. For a round number, it is only the first of them
+// that has a calendar, since the same round of another year is another race.
+// If the user may have expected another race, note is called with a message.
 func ResolveRace(ctx context.Context, calendar func(context.Context, int) ([]Race, error), query string, year int, now time.Time, note func(string)) (Race, error) {
 	years := []int{year}
 	if year == 0 {
 		y := CurrentYear(now)
 		years = []int{y, y - 1}
 	}
+	_, isRound := roundNumber(query)
 
-	var upcoming *Race // the first match that has not been held yet
-	var known []Race   // the latest season that has a calendar
-	for _, y := range years {
+	var coming *Race // the first match that is not finished
+	var known []Race // the latest season that has a calendar
+	var y int
+	for _, y = range years {
 		races, err := calendar(ctx, y)
 		if err != nil {
 			return Race{}, err
 		}
-		if known == nil && len(races) > 0 {
+		if len(races) == 0 {
+			continue
+		}
+		if known == nil {
 			known = races
 		}
 		matches := races
 		if query != "" {
 			matches = matchRaces(races, query)
 		}
-		var finished, later []Race
-		for _, r := range matches {
-			if r.Finished(now) {
-				finished = append(finished, r)
-				continue
-			}
-			later = append(later, r)
-			if upcoming == nil {
-				upcoming = &r
-			}
-		}
+		finished := filterRaces(matches, func(r Race) bool { return r.Finished(now) })
+		later := filterRaces(matches, func(r Race) bool { return !r.Finished(now) })
 		switch {
-		case len(finished) == 0:
-			continue
-		case query == "":
+		case len(finished) > 0 && query == "":
 			return finished[len(finished)-1], nil
 		case len(finished) > 1:
-			return Race{}, clierr.New(
-				fmt.Sprintf("「%s」に当てはまるレースが複数あります", query),
-				"次のどれかを指定してください:\n"+listRaces(finished))
-		default:
-			if len(later) > 0 {
-				note(fmt.Sprintf("「%s」は、まだ開催されていない次のレースにも当てはまります:\n%s", query, listRaces(later)))
+			hint := "次のどれかを指定してください:\n"
+			if y != CurrentYear(now) {
+				hint = fmt.Sprintf("--year %d を付けて、%s", y, hint)
+			}
+			return Race{}, clierr.New(fmt.Sprintf("「%s」に当てはまるレースが%d年に複数あります", query, y), hint+listRaces(finished))
+		case len(finished) == 1:
+			switch {
+			case coming != nil:
+				note(fmt.Sprintf("%s。%d年のレースを表示します", coming.pending(now), y))
+			case y != known[0].Season:
+				note(fmt.Sprintf("「%s」に当てはまるレースは%d年にないため、%d年のレースを表示します", query, known[0].Season, y))
+			case len(later) > 0:
+				note(fmt.Sprintf("「%s」は、まだ表示できない次のレースにも当てはまります:\n%s", query, listRaces(later)))
 			}
 			return finished[0], nil
 		}
+		if coming == nil && len(later) > 0 {
+			coming = &later[0]
+		}
+		if isRound {
+			break
+		}
 	}
 
+	earlier := fmt.Sprintf("前の年のレースは --year %d で指定できます", y-1)
 	switch {
-	case upcoming != nil:
-		return Race{}, clierr.New(
-			fmt.Sprintf("%s %d はまだ開催されていません", upcoming.Name, upcoming.Season),
-			"前の年のレースは --year で指定できます")
+	case coming != nil && coming.Season == y:
+		return Race{}, clierr.New(coming.pending(now), earlier)
+	case coming != nil:
+		return Race{}, clierr.New(coming.pending(now), "") // nor was it held last year
 	case known == nil:
 		return Race{}, clierr.New(fmt.Sprintf("%d年の日程が見つかりません", years[0]), "")
-	default:
-		return Race{}, clierr.New(
-			fmt.Sprintf("「%s」に当てはまるレースが%d年に見つかりません", query, known[0].Season),
-			fmt.Sprintf("%d年のレース:\n%s", known[0].Season, listRaces(known)))
 	}
+	season := known[0].Season
+	hint := fmt.Sprintf("%d年のレース:\n%s", season, listRaces(known))
+	if isRound {
+		hint = earlier + "\n" + hint
+	}
+	return Race{}, clierr.New(fmt.Sprintf("「%s」に当てはまるレースが%d年に見つかりません", query, season), hint)
 }
 
 func listRaces(races []Race) string {
@@ -173,7 +215,7 @@ func matchRaces(races []Race, query string) []Race {
 	if q == "" {
 		return nil
 	}
-	if round, err := strconv.Atoi(q); err == nil {
+	if round, ok := roundNumber(query); ok {
 		return filterRaces(races, func(r Race) bool { return r.Round == round })
 	}
 	for _, match := range []func(field string) bool{
@@ -190,6 +232,11 @@ func matchRaces(races []Race, query string) []Race {
 		}
 	}
 	return nil
+}
+
+func roundNumber(query string) (int, bool) {
+	n, err := strconv.Atoi(Normalize(query))
+	return n, err == nil
 }
 
 func filterRaces(races []Race, keep func(Race) bool) []Race {

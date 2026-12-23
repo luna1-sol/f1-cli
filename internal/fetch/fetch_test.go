@@ -21,6 +21,8 @@ const (
 	jolpica = "https://api.jolpi.ca/ergast/f1/2026.json"
 )
 
+const year = 365 * 24 * time.Hour
+
 type value struct{ N int }
 
 // server is a scripted remote API: each request gets the next reply, and the
@@ -52,6 +54,37 @@ func reply(status int, body string, header ...string) func() (*http.Response, er
 }
 
 func offline() (*http.Response, error) { return nil, errors.New("no route to host") }
+
+// silent accepts requests but never answers.
+type silent struct{}
+
+func (silent) RoundTrip(r *http.Request) (*http.Response, error) {
+	<-r.Context().Done()
+	return nil, r.Context().Err()
+}
+
+// slow answers at once, but the body arrives ten seconds later.
+type slow struct{ body string }
+
+func (s slow) RoundTrip(r *http.Request) (*http.Response, error) {
+	return &http.Response{StatusCode: 200, Header: http.Header{}, Body: &slowBody{r.Context(), strings.NewReader(s.body)}}, nil
+}
+
+type slowBody struct {
+	ctx  context.Context
+	data *strings.Reader
+}
+
+func (b *slowBody) Read(p []byte) (int, error) {
+	if b.data.Size() == int64(b.data.Len()) {
+		if err := sleep(b.ctx, 10*time.Second); err != nil {
+			return 0, err
+		}
+	}
+	return b.data.Read(p)
+}
+
+func (b *slowBody) Close() error { return nil }
 
 func get(t *testing.T, c *Client, url string, ttl time.Duration) (value, error) {
 	t.Helper()
@@ -88,17 +121,6 @@ func TestServesFreshCache(t *testing.T) {
 	})
 }
 
-func TestKeepsForeverEntries(t *testing.T) {
-	dir := t.TempDir()
-	synctest.Test(t, func(t *testing.T) {
-		s := &server{replies: []func() (*http.Response, error){reply(200, `{"N":1}`), reply(200, `{"N":2}`)}}
-		c := New(Config{CacheDir: dir, Transport: s})
-		mustGet(t, c, jolpica, Forever, 1)
-		time.Sleep(10 * 365 * 24 * time.Hour)
-		mustGet(t, c, jolpica, Forever, 1)
-	})
-}
-
 func TestRefetchesAfterTTL(t *testing.T) {
 	dir := t.TempDir()
 	synctest.Test(t, func(t *testing.T) {
@@ -115,7 +137,7 @@ func TestDoesNotCacheIncomplete(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		s := &server{replies: []func() (*http.Response, error){reply(200, `{"N":0}`), reply(200, `{"N":2}`)}}
 		c := New(Config{CacheDir: dir, Transport: s})
-		o := Options[value]{TTL: Forever, Complete: func(v value) bool { return v.N > 0 }}
+		o := Options[value]{TTL: year, Complete: func(v value) bool { return v.N > 0 }}
 		for _, want := range []int{0, 2, 2} {
 			v, err := GetJSON(t.Context(), c, jolpica, o)
 			if err != nil || v.N != want {
@@ -132,7 +154,7 @@ func TestIgnoresCorruptCache(t *testing.T) {
 	for _, broken := range []string{`{"savedAt":`, `{"savedAt":"2026-01-01T00:00:00Z","body":"text"}`, ``} {
 		dir := t.TempDir()
 		s := &server{replies: []func() (*http.Response, error){reply(200, `{"N":1}`), reply(200, `{"N":2}`)}}
-		mustGet(t, New(Config{CacheDir: dir, Transport: s}), jolpica, Forever, 1)
+		mustGet(t, New(Config{CacheDir: dir, Transport: s}), jolpica, year, 1)
 		files, err := filepath.Glob(filepath.Join(dir, "*.json"))
 		if err != nil || len(files) != 1 {
 			t.Fatalf("cache files = %v, %v; want one", files, err)
@@ -140,7 +162,7 @@ func TestIgnoresCorruptCache(t *testing.T) {
 		if err := os.WriteFile(files[0], []byte(broken), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		mustGet(t, New(Config{CacheDir: dir, Transport: s}), jolpica, Forever, 2)
+		mustGet(t, New(Config{CacheDir: dir, Transport: s}), jolpica, year, 2)
 	}
 }
 
@@ -230,10 +252,10 @@ func TestSpacesRequestsPerHost(t *testing.T) {
 func TestNotFound(t *testing.T) {
 	s := &server{replies: []func() (*http.Response, error){reply(404, `{"detail":"No results found."}`), reply(200, `{"N":1}`)}}
 	c := New(Config{CacheDir: t.TempDir(), Transport: s})
-	if _, err := get(t, c, openF1, Forever); !errors.Is(err, ErrNotFound) {
+	if _, err := get(t, c, openF1, year); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("error = %v, want ErrNotFound", err)
 	}
-	mustGet(t, c, openF1, Forever, 1)
+	mustGet(t, c, openF1, year, 1)
 }
 
 func TestExplainsLiveLock(t *testing.T) {
@@ -285,9 +307,9 @@ func TestTTLCountsFromWhenDataWasSaved(t *testing.T) {
 		c := New(Config{CacheDir: dir, Transport: s})
 		mustGet(t, c, jolpica, time.Minute, 1)
 		time.Sleep(time.Hour)
-		mustGet(t, c, jolpica, Forever, 2)
+		mustGet(t, c, jolpica, year, 2)
 		time.Sleep(time.Hour)
-		mustGet(t, c, jolpica, Forever, 2)
+		mustGet(t, c, jolpica, year, 2)
 	})
 }
 
@@ -301,7 +323,7 @@ func TestKeepsMissingAnswers(t *testing.T) {
 			warnings := 0
 			s := &server{replies: []func() (*http.Response, error){first, offline}}
 			c := New(Config{CacheDir: dir, Transport: s, Warn: func(string) { warnings++ }})
-			o := Options[value]{TTL: Forever, Complete: func(v value) bool { return v.N > 0 }, IncompleteTTL: time.Hour}
+			o := Options[value]{TTL: year, Complete: func(v value) bool { return v.N > 0 }, IncompleteTTL: time.Hour}
 			check := func() {
 				t.Helper()
 				v, err := GetJSON(t.Context(), c, openF1, o)
@@ -327,8 +349,8 @@ func TestWithoutCacheDir(t *testing.T) {
 	t.Chdir(t.TempDir())
 	s := &server{replies: []func() (*http.Response, error){reply(200, `{"N":1}`), reply(200, `{"N":2}`)}}
 	c := New(Config{Transport: s})
-	mustGet(t, c, jolpica, Forever, 1)
-	mustGet(t, c, jolpica, Forever, 2)
+	mustGet(t, c, jolpica, year, 1)
+	mustGet(t, c, jolpica, year, 2)
 	if files, _ := filepath.Glob("*"); len(files) != 0 {
 		t.Errorf("wrote %v to the working directory", files)
 	}
@@ -360,4 +382,118 @@ func TestRefetchesDataSavedInTheFuture(t *testing.T) {
 	mustGet(t, c, jolpica, 10*time.Minute, 1)
 	now = now.Add(-9 * time.Hour)
 	mustGet(t, c, jolpica, 10*time.Minute, 2)
+}
+
+// Data does not disappear, so an answer without it is a fault of the API. It
+// must not replace what was saved.
+func TestKeepsSavedDataWhenTheAnswerIsBad(t *testing.T) {
+	for name, bad := range map[string]func() (*http.Response, error){
+		"not found":  reply(404, `{"detail":"No results found."}`),
+		"incomplete": reply(200, `{"N":0}`),
+		"not JSON":   reply(200, `<html>`),
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			synctest.Test(t, func(t *testing.T) {
+				var warnings []string
+				s := &server{replies: []func() (*http.Response, error){reply(200, `{"N":1}`), bad, offline, reply(200, `{"N":2}`)}}
+				o := Options[value]{TTL: time.Minute, Complete: func(v value) bool { return v.N > 0 }, IncompleteTTL: time.Hour}
+				for i, want := range []int{1, 1, 1, 2} { // one command each
+					c := New(Config{CacheDir: dir, Transport: s, Warn: func(m string) { warnings = append(warnings, m) }})
+					if v, err := GetJSON(t.Context(), c, jolpica, o); err != nil || v.N != want {
+						t.Errorf("request %d: got %v, %v; want %d", i+1, v, err, want)
+					}
+					time.Sleep(2 * time.Minute)
+				}
+				if len(warnings) != 2 || !strings.Contains(warnings[0], "api.jolpi.ca") {
+					t.Errorf("warnings = %q, want one for the bad answer and one for being offline", warnings)
+				}
+			})
+		})
+	}
+}
+
+func TestDoesNotWaitLongWithSavedData(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		online := New(Config{CacheDir: dir, Transport: &server{replies: []func() (*http.Response, error){reply(200, `{"N":1}`)}}})
+		mustGet(t, online, jolpica+"?a", time.Second, 1)
+		mustGet(t, online, jolpica+"?b", time.Second, 1)
+		time.Sleep(time.Minute)
+
+		c := New(Config{CacheDir: dir, Transport: silent{}})
+		start := time.Now()
+		mustGet(t, c, jolpica+"?a", time.Second, 1)
+		mustGet(t, c, jolpica+"?b", time.Second, 1)
+		if waited := time.Since(start); waited != 5*time.Second {
+			t.Errorf("waited %v for a server that does not answer, want 5s in total", waited)
+		}
+		// Without a saved copy, there is nothing better to do than to wait.
+		start = time.Now()
+		_, err := get(t, c, jolpica+"?c", time.Second)
+		if ce := cliError(t, err); !strings.Contains(ce.Message, "接続できません") || time.Since(start) != 30*time.Second {
+			t.Errorf("%v after %v, want a connection error after 30s", err, time.Since(start))
+		}
+	})
+}
+
+func TestWaitsForSlowDownloadWithSavedData(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		s := &server{replies: []func() (*http.Response, error){reply(200, `{"N":1}`)}}
+		mustGet(t, New(Config{CacheDir: dir, Transport: s}), jolpica, time.Second, 1)
+		time.Sleep(time.Minute)
+		mustGet(t, New(Config{CacheDir: dir, Transport: slow{`{"N":2}`}}), jolpica, time.Second, 2)
+	})
+}
+
+// Once there should be data, a saved answer without it says nothing.
+func TestIgnoresSavedAnswerWithoutDataWhenThereShouldBeSome(t *testing.T) {
+	for name, first := range map[string]func() (*http.Response, error){
+		"not found":  reply(404, "{}"),
+		"incomplete": reply(200, `{"N":0}`),
+	} {
+		dir := t.TempDir()
+		var warnings []string
+		s := &server{replies: []func() (*http.Response, error){first, offline, reply(200, `{"N":2}`)}}
+		c := New(Config{CacheDir: dir, Transport: s, Warn: func(m string) { warnings = append(warnings, m) }})
+		o := Options[value]{TTL: year, Complete: func(v value) bool { return v.N > 0 }, IncompleteTTL: time.Hour}
+		_, _ = GetJSON(t.Context(), c, openF1, o)
+
+		o.IncompleteTTL = 0
+		if v, err := GetJSON(t.Context(), c, openF1, o); err == nil || !strings.Contains(err.Error(), "接続できません") || len(warnings) != 0 {
+			t.Errorf("%s: got %v, %v with warnings %q; want a connection error", name, v, err, warnings)
+		}
+		if v, err := GetJSON(t.Context(), c, openF1, o); err != nil || v.N != 2 {
+			t.Errorf("%s: got %v, %v; want 2", name, v, err)
+		}
+	}
+}
+
+func TestInterruptedRequestDoesNotUseSavedData(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		s := &server{replies: []func() (*http.Response, error){reply(200, `{"N":1}`)}}
+		mustGet(t, New(Config{CacheDir: dir, Transport: s}), jolpica, time.Second, 1)
+		time.Sleep(time.Minute)
+
+		c := New(Config{CacheDir: dir, Transport: silent{}, Warn: func(m string) { t.Errorf("warned: %s", m) }})
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if v, err := GetJSON(ctx, c, jolpica, Options[value]{TTL: time.Second}); !errors.Is(err, context.DeadlineExceeded) {
+			t.Errorf("got %v, %v; want the error of the context", v, err)
+		}
+	})
+}
+
+// An older version saved data for longer than this one would.
+func TestShorterTTLAppliesToSavedData(t *testing.T) {
+	dir := t.TempDir()
+	synctest.Test(t, func(t *testing.T) {
+		s := &server{replies: []func() (*http.Response, error){reply(200, `{"N":1}`), reply(200, `{"N":2}`)}}
+		c := New(Config{CacheDir: dir, Transport: s})
+		mustGet(t, c, jolpica, year, 1)
+		time.Sleep(2 * time.Hour)
+		mustGet(t, c, jolpica, time.Hour, 2)
+	})
 }

@@ -25,7 +25,6 @@ func comparePace(t *testing.T, a, b string) (Pace, error) {
 	}
 	return BuildPace(da, db,
 		load[f1api.Lap](t, "abudhabi-laps"),
-		load[f1api.Pit](t, "abudhabi-pit"),
 		load[f1api.Stint](t, "abudhabi-stints"),
 		load[f1api.RaceControlMessage](t, "abudhabi-race_control"))
 }
@@ -103,7 +102,7 @@ func TestBuildPaceMatchesSafetyCarByTime(t *testing.T) {
 	deployed.Date, ending.Date = deployed.Date.Add(10*time.Second), ending.Date.Add(50*time.Second)
 
 	p, err := BuildPace(f1api.Driver{DriverNumber: 1, NameAcronym: "ONE"}, f1api.Driver{DriverNumber: 2, NameAcronym: "TWO"},
-		laps, nil, nil, []f1api.RaceControlMessage{deployed, ending})
+		laps, nil, []f1api.RaceControlMessage{deployed, ending})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +159,7 @@ func TestBuildPaceExcludesRestartLap(t *testing.T) {
 	restart := message(4, 5, "Other", "", "STANDING START PROCEDURE")
 	red.Date, restart.Date = red.Date.Add(30*time.Second), restart.Date.Add(30*time.Second)
 	p, err := BuildPace(f1api.Driver{DriverNumber: 1}, f1api.Driver{DriverNumber: 2},
-		append(minuteLaps(1, 8), minuteLaps(2, 8)...), nil, nil, []f1api.RaceControlMessage{red, restart})
+		append(minuteLaps(1, 8), minuteLaps(2, 8)...), nil, []f1api.RaceControlMessage{red, restart})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -169,11 +168,11 @@ func TestBuildPaceExcludesRestartLap(t *testing.T) {
 	}
 }
 
-// Some races have no pit data, but the lap out of the pits is still marked.
-func TestBuildPaceWithoutPitData(t *testing.T) {
+// The lap out of the pits also shows the lap in, should its sectors be missing.
+func TestBuildPaceWithoutSectorData(t *testing.T) {
 	laps := append(minuteLaps(1, 8), minuteLaps(2, 8)...)
 	laps[4].IsPitOutLap = true // driver 1, lap 5
-	p, err := BuildPace(f1api.Driver{DriverNumber: 1}, f1api.Driver{DriverNumber: 2}, laps, nil, nil, nil)
+	p, err := BuildPace(f1api.Driver{DriverNumber: 1}, f1api.Driver{DriverNumber: 2}, laps, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,7 +196,7 @@ func TestBuildPaceExcludesLastSafetyCarLap(t *testing.T) {
 	in := message(5, 6, "SafetyCar", "", "SAFETY CAR IN THIS LAP")
 	deployed.Date, in.Date = deployed.Date.Add(10*time.Second), in.Date.Add(20*time.Second)
 	p, err := BuildPace(f1api.Driver{DriverNumber: 1}, f1api.Driver{DriverNumber: 2},
-		append(leader, follower...), nil, nil, []f1api.RaceControlMessage{deployed, in})
+		append(leader, follower...), nil, []f1api.RaceControlMessage{deployed, in})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -213,7 +212,7 @@ func TestBuildPaceExcludesLastSafetyCarLap(t *testing.T) {
 // The restart of the Dutch Grand Prix of 2026 took an extra formation lap.
 func TestBuildPaceDutchGrandPrix2026(t *testing.T) {
 	p, err := BuildPace(f1api.Driver{DriverNumber: 12, NameAcronym: "ANT"}, f1api.Driver{DriverNumber: 10, NameAcronym: "GAS"},
-		load[f1api.Lap](t, "laps-11353"), load[f1api.Pit](t, "pit-11353"), nil, load[f1api.RaceControlMessage](t, "rc-11353"))
+		load[f1api.Lap](t, "laps-11353"), nil, load[f1api.RaceControlMessage](t, "rc-11353"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -228,10 +227,23 @@ func TestBuildPaceDutchGrandPrix2026(t *testing.T) {
 	}
 }
 
+// STR drove into the pits to retire at the end of lap 45, ten seconds slower
+// than before.
+func TestBuildPaceDriverWhoRetired(t *testing.T) {
+	p, err := BuildPace(f1api.Driver{DriverNumber: 18, NameAcronym: "STR"}, f1api.Driver{DriverNumber: 10, NameAcronym: "GAS"},
+		load[f1api.Lap](t, "laps-11353"), nil, load[f1api.RaceControlMessage](t, "rc-11353"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if last := p.A.CleanLaps[len(p.A.CleanLaps)-1]; last.Lap != 44 {
+		t.Errorf("last clean lap = %+v, want lap 44", last)
+	}
+}
+
 func cleanLapsWith(t *testing.T, messages ...f1api.RaceControlMessage) []int {
 	t.Helper()
 	p, err := BuildPace(f1api.Driver{DriverNumber: 1}, f1api.Driver{DriverNumber: 2},
-		append(minuteLaps(1, 8), minuteLaps(2, 8)...), nil, nil, messages)
+		append(minuteLaps(1, 8), minuteLaps(2, 8)...), nil, messages)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -257,14 +269,61 @@ func TestBuildPaceExcludesLapStartedAsVSCEnds(t *testing.T) {
 	}
 }
 
-// A wet race can begin with formation laps that count as race laps.
+// A wet race can begin behind the safety car, with laps that count as race laps.
 func TestBuildPaceExcludesFormationLaps(t *testing.T) {
 	start := seconds(message(2, 3, "Other", "", "STANDING START"), 30)
-	if got := cleanLapsWith(t, start); !slices.Equal(got, []int{2, 5, 6, 7, 8}) {
-		t.Errorf("clean laps = %v, want laps 3 and 4 left out", got)
+	if got := cleanLapsWith(t, start); !slices.Equal(got, []int{5, 6, 7, 8}) {
+		t.Errorf("clean laps = %v, want laps 2 to 4 left out", got)
 	}
 	noted := seconds(message(5, 6, "Other", "", "INCIDENT INVOLVING CAR 4 (NOR) NOTED - STANDING START PROCEDURE"), 30)
 	if got := cleanLapsWith(t, noted); len(got) != 7 {
 		t.Errorf("clean laps = %v, want all but the first", got)
+	}
+}
+
+// An extra formation lap before the race says nothing about its laps.
+func TestBuildPaceIgnoresMessagesBeforeTheRace(t *testing.T) {
+	extra := seconds(message(0, 1, "Other", "", "EXTRA FORMATION LAP"), -300)
+	if got := cleanLapsWith(t, extra); !slices.Equal(got, []int{2, 3, 4, 5, 6, 7, 8}) {
+		t.Errorf("clean laps = %v, want all but the first", got)
+	}
+}
+
+func TestBuildPaceExcludesLapsBehindSafetyCarAfterRedFlag(t *testing.T) {
+	got := cleanLapsWith(t,
+		seconds(message(2, 3, "Flag", "RED", "RED FLAG"), 30),
+		seconds(message(2, 3, "Other", "", "RACE WILL RESUME AT 12:03"), 50),
+		seconds(message(4, 5, "Other", "", "CAR 4 (NOR) TIME 1:30.000 DELETED - TRACK LIMITS"), 30),
+		seconds(message(5, 6, "Other", "", "ROLLING START"), 30))
+	if !slices.Equal(got, []int{2, 8}) {
+		t.Errorf("clean laps = %v, want laps 3 to 7 left out", got)
+	}
+}
+
+// A driver who retires in the pits has no lap out of them.
+func TestBuildPaceExcludesLapIntoPitsToRetire(t *testing.T) {
+	laps := append(minuteLaps(1, 5), minuteLaps(2, 8)...)
+	laps[4].SegmentsSector3 = []int{2048, 2064}
+	p, err := BuildPace(f1api.Driver{DriverNumber: 1}, f1api.Driver{DriverNumber: 2}, laps, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cleanLapNumbers(p.A); !slices.Equal(got, []int{2, 3, 4}) || p.A.Excluded.Pit != 1 {
+		t.Errorf("clean laps %v, %d in the pits; want lap 5 left out", got, p.A.Excluded.Pit)
+	}
+}
+
+// OpenF1 lacks laps of some races, and may have a row for a lap that was never
+// completed.
+func TestBuildPaceCountsLapsWithoutTime(t *testing.T) {
+	laps := append(slices.Delete(minuteLaps(1, 8), 1, 4), minuteLaps(2, 8)...) // no laps 2 to 4
+	laps[2].LapDuration = nil                                                  // lap 6
+	laps = append(laps, f1api.Lap{DriverNumber: 1, LapNumber: 9})
+	p, err := BuildPace(f1api.Driver{DriverNumber: 1}, f1api.Driver{DriverNumber: 2}, laps, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cleanLapNumbers(p.A); !slices.Equal(got, []int{5, 7, 8}) || p.A.Excluded != (Excluded{Lap1: 1, NoTime: 4}) {
+		t.Errorf("clean laps %v, excluded %+v; want laps 2, 3, 4 and 6 without a time", got, p.A.Excluded)
 	}
 }

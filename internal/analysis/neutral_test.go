@@ -58,6 +58,9 @@ func TestNeutralPeriodsEdges(t *testing.T) {
 	flag := message(40, 22, "Flag", "CHEQUERED", "CHEQUERED FLAG")
 	noLap := message(35, 0, "SafetyCar", "", "SAFETY CAR IN THIS LAP")
 	noLap.LapNumber = nil
+	early := message(0, 0, "Flag", "RED", "RED FLAG")
+	early.LapNumber = nil
+	lapZero := message(0, 0, "SafetyCar", "", "SAFETY CAR DEPLOYED")
 
 	for name, tt := range map[string]struct {
 		messages []f1api.RaceControlMessage
@@ -70,6 +73,19 @@ func TestNeutralPeriodsEdges(t *testing.T) {
 		"nothing after finish":  {[]f1api.RaceControlMessage{flag, message(50, 22, "Flag", "RED", "RED FLAG")}, ""},
 		"no messages":           {nil, ""},
 		"red flag infringement": {[]f1api.RaceControlMessage{message(0, 5, "Other", "", "INCIDENT INVOLVING CAR 6 (HAD) NOTED - RED FLAG INFRINGEMENT"), flag}, ""},
+		"restart after laps behind the safety car": {[]f1api.RaceControlMessage{
+			red,
+			message(10, 10, "Other", "", "RACE WILL RESUME AT 12:12"),
+			message(15, 12, "Other", "", "CAR 4 (NOR) TIME 1:30.000 DELETED - TRACK LIMITS"),
+			message(17, 13, "Other", "", "ROLLING START"),
+			flag}, "RED 10-13"},
+		"incident at the restart": {[]f1api.RaceControlMessage{
+			red,
+			message(10, 10, "Other", "", "STANDING START"),
+			message(13, 11, "Other", "", "INCIDENT INVOLVING CAR 4 (NOR) NOTED - STANDING START PROCEDURE"),
+			flag}, "RED 10-10"},
+		"before the first lap number": {[]f1api.RaceControlMessage{early, flag}, "RED 1-1"},
+		"lap zero":                    {[]f1api.RaceControlMessage{lapZero, flag}, "SC 1-22"},
 	} {
 		if got := summary(NeutralPeriods(tt.messages)); got != tt.want {
 			t.Errorf("%s: got %q, want %q", name, got, tt.want)

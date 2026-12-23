@@ -92,23 +92,6 @@ func TestNextWithoutStartTime(t *testing.T) {
 	}
 }
 
-func TestResultShowsDisqualification(t *testing.T) {
-	gap := "+2.225"
-	out := Result(f1api.Race{Date: "2023-10-22"}, []f1api.ResultRow{
-		{Position: "1", Code: "VER", Laps: 56, Status: "Finished"},
-		{Position: "19", Code: "HAM", Laps: 56, Time: &gap, Status: "Disqualified"},
-	}, Style{Width: 80})
-	line := ""
-	for l := range strings.Lines(out) {
-		if strings.Contains(l, "HAM") {
-			line = l
-		}
-	}
-	if !strings.Contains(line, "Disqualified") || strings.Contains(line, "+2.225") || strings.Contains(line, "19") {
-		t.Errorf("line = %q", line)
-	}
-}
-
 func TestFitKeepsColourCodesWhole(t *testing.T) {
 	painted := "\x1b[38;5;196mabcdefghij\x1b[0m"
 	if got := fit(painted, 6); got != "\x1b[38;5;196mabcd\x1b[0m.." {

@@ -50,8 +50,8 @@ func cacheDir() string {
 func style() render.Style {
 	fd := int(os.Stdout.Fd())
 	st := render.Style{Width: defaultWidth}
-	if w, _, err := term.GetSize(fd); err == nil && w > 0 {
-		st.Width = w
+	if w, _, err := term.GetSize(fd); err == nil && w > unusedColumns {
+		st.Width = w - unusedColumns
 	}
 	st.Color = term.IsTerminal(fd) && os.Getenv("NO_COLOR") == "" && enableANSI()
 	return st

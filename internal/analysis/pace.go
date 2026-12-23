@@ -40,10 +40,11 @@ type CleanLap struct {
 	Seconds float64 `json:"seconds"`
 }
 
-// Excluded counts the laps that are not clean, each under one reason.
+// Excluded counts the completed laps that are not clean, each under one
+// reason.
 type Excluded struct {
 	Lap1    int `json:"lap1"`
-	NoTime  int `json:"noTime"`
+	NoTime  int `json:"noTime"` // the API lacks the lap or its time
 	Pit     int `json:"pit"`
 	Neutral int `json:"neutral"`
 }
@@ -79,15 +80,15 @@ func FindDriver(drivers []f1api.Driver, query string) (f1api.Driver, error) {
 }
 
 // BuildPace compares the clean laps of a and b.
-func BuildPace(a, b f1api.Driver, laps []f1api.Lap, pits []f1api.Pit, stints []f1api.Stint, messages []f1api.RaceControlMessage) (Pace, error) {
+func BuildPace(a, b f1api.Driver, laps []f1api.Lap, stints []f1api.Stint, messages []f1api.RaceControlMessage) (Pace, error) {
 	if a.DriverNumber == b.DriverNumber {
 		return Pace{}, clierr.Usage("同じ選手同士は比較できません", "別の選手を2人指定してください")
 	}
 	neutral := untilGreen(NeutralPeriods(messages), laps)
 	starts := startProcedures(neutral, messages, laps)
 	p := Pace{
-		A:      driverPace(a, laps, pits, stints, neutral, starts),
-		B:      driverPace(b, laps, pits, stints, neutral, starts),
+		A:      driverPace(a, laps, stints, neutral, starts),
+		B:      driverPace(b, laps, stints, neutral, starts),
 		Deltas: []LapDelta{},
 	}
 	for _, d := range []DriverPace{p.A, p.B} {
@@ -115,48 +116,43 @@ func BuildPace(a, b f1api.Driver, laps []f1api.Lap, pits []f1api.Pit, stints []f
 	return p, nil
 }
 
-func driverPace(d f1api.Driver, laps []f1api.Lap, pits []f1api.Pit, stints []f1api.Stint, neutral []NeutralPeriod, starts []startProcedure) DriverPace {
+func driverPace(d f1api.Driver, laps []f1api.Lap, stints []f1api.Stint, neutral []NeutralPeriod, starts []startProcedure) DriverPace {
 	p := DriverPace{Code: d.NameAcronym, Colour: colour(d), CleanLaps: []CleanLap{}, Stints: []PaceStint{}}
-	pitLaps := map[int]bool{}
-	for _, pit := range pits {
-		if pit.DriverNumber == d.DriverNumber {
-			pitLaps[pit.LapNumber] = true
-		}
-	}
-	var own []f1api.Lap
-	lastLap := 0
+	own := map[int]f1api.Lap{}
+	completed := 0
 	for _, l := range laps {
 		if l.DriverNumber != d.DriverNumber {
 			continue
 		}
-		own = append(own, l)
-		lastLap = max(lastLap, l.LapNumber)
-		if l.IsPitOutLap {
-			// Pit data is missing for some races, so also infer the lap in.
-			pitLaps[l.LapNumber-1] = true
+		own[l.LapNumber] = l
+		done := l.LapNumber - 1
+		if l.LapDuration != nil {
+			done = l.LapNumber
 		}
+		completed = max(completed, done)
 	}
 	starting := startLaps(own, starts)
-	for _, l := range own {
+	for n := 1; n <= completed; n++ {
+		l := own[n]
 		switch {
-		case l.LapNumber == 1:
+		case n == 1:
 			p.Excluded.Lap1++
 		case l.LapDuration == nil:
 			p.Excluded.NoTime++
-		case l.IsPitOutLap || pitLaps[l.LapNumber]:
+		case l.IsPitOutLap || l.IntoPits() || own[n+1].IsPitOutLap:
 			p.Excluded.Pit++
-		case starting[l.LapNumber] || isNeutral(l, neutral):
+		case starting[n] || isNeutral(l, neutral):
 			p.Excluded.Neutral++
 		default:
-			p.CleanLaps = append(p.CleanLaps, CleanLap{Lap: l.LapNumber, Seconds: *l.LapDuration})
+			p.CleanLaps = append(p.CleanLaps, CleanLap{Lap: n, Seconds: *l.LapDuration})
 		}
 	}
 
 	if len(p.CleanLaps) > 0 {
-		times := lapTimes(p.CleanLaps, 1, lastLap)
+		times := lapTimes(p.CleanLaps, 1, completed)
 		p.Mean, p.Median, p.Best = mean(times), median(times), slices.Min(times)
 	}
-	for _, s := range driverStints(stints, d.DriverNumber, lastLap) {
+	for _, s := range driverStints(stints, d.DriverNumber, completed) {
 		times := lapTimes(p.CleanLaps, s.StartLap, s.EndLap)
 		stint := PaceStint{Compound: s.Compound, StartLap: s.StartLap, EndLap: s.EndLap, CleanLaps: len(times)}
 		if len(times) > 0 {
@@ -206,28 +202,29 @@ func leaderCompletes(lap int, after time.Time, laps []f1api.Lap) time.Time {
 	return *first
 }
 
-// startProcedure is the time in which the cars form up on the grid: from race
-// control's message until the leader completes that lap.
+// startProcedure is the time in which the cars follow the safety car or form
+// up on the grid, until the leader completes the lap before the start.
 type startProcedure struct{ from, to time.Time }
 
 // startProcedures finds the restarts after red flags, and the start of a wet
-// race that begins with formation laps that count as race laps.
+// race that begins behind the safety car.
 func startProcedures(periods []NeutralPeriod, messages []f1api.RaceControlMessage, laps []f1api.Lap) []startProcedure {
 	var starts []startProcedure
-	add := func(lap int, date time.Time) {
-		starts = append(starts, startProcedure{date, leaderCompletes(lap, date, laps)})
-	}
 	for _, p := range periods {
 		if p.Kind == RedFlag {
-			add(p.EndLap, p.EndDate)
+			starts = append(starts, startProcedure{p.EndDate, leaderCompletes(p.EndLap, p.EndDate, laps)})
 		}
 	}
+	raceStart := leaderCompletes(0, time.Time{}, laps)
 	for _, m := range messages {
-		for _, prefix := range []string{"STANDING START", "ROLLING START", "EXTRA FORMATION LAP"} {
-			if m.LapNumber != nil && strings.HasPrefix(m.Message, prefix) {
-				add(*m.LapNumber, m.Date)
-			}
+		if m.LapNumber == nil || !isStart(m) || m.Date.Before(raceStart) {
+			continue
 		}
+		from := m.Date
+		if !slices.ContainsFunc(periods, func(p NeutralPeriod) bool { return p.Kind == RedFlag && p.StartDate.Before(m.Date) }) {
+			from = raceStart
+		}
+		starts = append(starts, startProcedure{from, leaderCompletes(*m.LapNumber, m.Date, laps)})
 	}
 	return starts
 }
@@ -235,7 +232,7 @@ func startProcedures(periods []NeutralPeriod, messages []f1api.RaceControlMessag
 // startLaps returns the laps during the start procedures, and the one after
 // each. That lap includes the start itself, so it is as slow as the first lap
 // of the race.
-func startLaps(laps []f1api.Lap, starts []startProcedure) map[int]bool {
+func startLaps(laps map[int]f1api.Lap, starts []startProcedure) map[int]bool {
 	starting := map[int]bool{}
 	for _, s := range starts {
 		next := 0

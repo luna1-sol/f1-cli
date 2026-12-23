@@ -34,7 +34,6 @@ func pace(t *testing.T) analysis.Pace {
 	p, err := analysis.BuildPace(
 		f1api.Driver{DriverNumber: 3, NameAcronym: "VER"}, f1api.Driver{DriverNumber: 81, NameAcronym: "PIA"},
 		load[f1api.Lap](t, "abudhabi-laps"),
-		load[f1api.Pit](t, "abudhabi-pit"),
 		load[f1api.Stint](t, "abudhabi-stints"),
 		load[f1api.RaceControlMessage](t, "abudhabi-race_control"))
 	if err != nil {
@@ -166,6 +165,19 @@ func TestPaceChart(t *testing.T) {
 		t.Errorf("got %q", got)
 	}
 	wantParts(t, out, "BBB が平均 0.100 秒/周 速い")
+}
+
+// Laps that the API lacks are not the same as laps left out of the comparison.
+func TestPaceShowsMissingLaps(t *testing.T) {
+	p := analysis.Pace{
+		A: analysis.DriverPace{Code: "AAA", Excluded: analysis.Excluded{Lap1: 1, NoTime: 24, Pit: 2, Neutral: 4}},
+		B: analysis.DriverPace{Code: "BBB", Excluded: analysis.Excluded{Lap1: 1, Neutral: 4}},
+	}
+	out := Pace(abuDhabi, p, Style{Width: 80})
+	wantParts(t, out, "除外した周: AAA 7、BBB 5(1周目、ピット、SC・VSC・赤旗)\n", "OpenF1に記録のない周: AAA 24、BBB 0\n")
+	if out := Pace(abuDhabi, pace(t), Style{Width: 80}); strings.Contains(out, "記録のない周") {
+		t.Errorf("mentions missing laps although there are none:\n%s", out)
+	}
 }
 
 func TestPaceWithoutCommonLaps(t *testing.T) {

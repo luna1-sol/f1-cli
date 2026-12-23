@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"f1-cli/internal/clierr"
@@ -15,8 +16,8 @@ const (
 	firstOpenF1Season = 2023
 	// maxStartGap is how far the two APIs may disagree about a race's start.
 	maxStartGap = 36 * time.Hour
-	// missingTTL is how long to believe that an old race lacks some data.
-	missingTTL = 30 * 24 * time.Hour
+	// raceLeadTime is how long before the start the messages of a race begin.
+	raceLeadTime = 2 * time.Hour
 )
 
 // Session identifies a race on OpenF1.
@@ -25,6 +26,8 @@ type Session struct {
 	DateStart   time.Time `json:"date_start"`
 	IsCancelled bool      `json:"is_cancelled"`
 }
+
+func (s Session) end() time.Time { return s.DateStart.Add(raceDuration) }
 
 // Driver is a driver as entered in a session.
 type Driver struct {
@@ -53,12 +56,18 @@ type Lap struct {
 	DateStart    *time.Time `json:"date_start"`
 	LapDuration  *float64   `json:"lap_duration"`
 	IsPitOutLap  bool       `json:"is_pit_out_lap"`
+	// SegmentsSector3 has a code for each part of the last sector.
+	SegmentsSector3 []int `json:"segments_sector_3"`
 }
 
-// Pit is a visit to the pit lane.
-type Pit struct {
-	DriverNumber int `json:"driver_number"`
-	LapNumber    int `json:"lap_number"`
+const pitLaneSegment = 2064
+
+// IntoPits reports whether the lap ended in the pit lane, for a stop or to
+// retire. The API's list of pit stops lacks the latter and, for some races, has
+// stops that never happened.
+func (l Lap) IntoPits() bool {
+	n := len(l.SegmentsSector3)
+	return n > 0 && l.SegmentsSector3[n-1] == pitLaneSegment
 }
 
 // RaceControlMessage is a message from race control.
@@ -111,7 +120,10 @@ func (o *OpenF1) RaceSession(ctx context.Context, race Race) (Session, error) {
 		return Session{}, notPublished()
 	}
 	url := fmt.Sprintf("%s/sessions?year=%d&session_name=Race", openF1URL, race.Season)
-	sessions, err := fetch.GetJSON(ctx, o.client, url, fetch.Options[[]Session]{TTL: yearTTL(race.Season, o.now())})
+	sessions, err := fetch.GetJSON(ctx, o.client, url, fetch.Options[[]Session]{
+		TTL:      yearTTL(race.Season, o.now()),
+		Complete: func(s []Session) bool { return len(s) > 0 },
+	})
 	if err != nil && !errors.Is(err, fetch.ErrNotFound) {
 		return Session{}, err
 	}
@@ -143,19 +155,12 @@ func (o *OpenF1) Laps(ctx context.Context, s Session) ([]Lap, error) {
 	return sessionData[Lap](ctx, o, s, "laps")
 }
 
-// Pits returns the pit lane visits of every driver. It returns none for races
-// where the API lacks them, such as Australia 2023.
-func (o *OpenF1) Pits(ctx context.Context, s Session) ([]Pit, error) {
-	pits, err := getSession[Pit](ctx, o, s, "pit", min(o.ttl(s), missingTTL))
-	if errors.Is(err, fetch.ErrNotFound) {
-		return nil, nil
-	}
-	return pits, err
-}
-
-// RaceControl returns the messages from race control.
+// RaceControl returns the messages from race control. It leaves out those of an
+// earlier session, which the API adds to some races.
 func (o *OpenF1) RaceControl(ctx context.Context, s Session) ([]RaceControlMessage, error) {
-	return sessionData[RaceControlMessage](ctx, o, s, "race_control")
+	messages, err := sessionData[RaceControlMessage](ctx, o, s, "race_control")
+	begin := s.DateStart.Add(-raceLeadTime)
+	return slices.DeleteFunc(messages, func(m RaceControlMessage) bool { return m.Date.Before(begin) }), err
 }
 
 // Results returns the final result of every driver.
@@ -165,25 +170,16 @@ func (o *OpenF1) Results(ctx context.Context, s Session) ([]SessionResult, error
 
 // sessionData returns the rows of an endpoint that every race should have.
 func sessionData[T any](ctx context.Context, o *OpenF1, s Session, endpoint string) ([]T, error) {
-	rows, err := getSession[T](ctx, o, s, endpoint, 0)
-	if !errors.Is(err, fetch.ErrNotFound) {
+	url := fmt.Sprintf("%s/%s?session_key=%d", openF1URL, endpoint, s.SessionKey)
+	rows, err := fetch.GetJSON(ctx, o.client, url, fetch.Options[[]T]{
+		TTL:      dataTTL(s.end(), o.now()),
+		Complete: func(rows []T) bool { return len(rows) > 0 },
+	})
+	if len(rows) > 0 || err != nil && !errors.Is(err, fetch.ErrNotFound) {
 		return rows, err
 	}
-	if o.ttl(s) == fetch.Forever {
+	if settled(s.end(), o.now()) {
 		return nil, clierr.New("OpenF1 にはこのレースのデータがありません", "結果は f1 result で確認できます")
 	}
 	return nil, notPublished()
-}
-
-func getSession[T any](ctx context.Context, o *OpenF1, s Session, endpoint string, incompleteTTL time.Duration) ([]T, error) {
-	url := fmt.Sprintf("%s/%s?session_key=%d", openF1URL, endpoint, s.SessionKey)
-	return fetch.GetJSON(ctx, o.client, url, fetch.Options[[]T]{
-		TTL:           o.ttl(s),
-		Complete:      func(rows []T) bool { return len(rows) > 0 },
-		IncompleteTTL: incompleteTTL,
-	})
-}
-
-func (o *OpenF1) ttl(s Session) time.Duration {
-	return dataTTL(s.DateStart.Add(raceDuration), o.now())
 }

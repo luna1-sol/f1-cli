@@ -28,7 +28,7 @@ const usage = `F1のレースを振り返るCLI
   f1 strategy [GP]         全員のタイヤ戦略(2023年以降)
   f1 pace <A> <B> [GP]     2人のペース比較(2023年以降)
 
-GPには名前、開催地、サーキット、ラウンド番号を指定できます。
+GPには名前、開催地、サーキット、今年のラウンド番号を指定できます。
 省略すると、終わったレースのうち最新のものを使います。
 
 オプション:
@@ -70,8 +70,8 @@ type app struct {
 	openF1  *f1api.OpenF1
 }
 
-// Run runs the command in args and returns its exit code: 1 for a failure and
-// 2 for incorrect usage.
+// Run runs the command in args and returns its exit code: 1 for a failure, 2
+// for incorrect usage, and 130 if ctx was cancelled, as shells do for Ctrl-C.
 func Run(ctx context.Context, args []string, env Env) int {
 	a := &app{env, f1api.NewJolpica(env.Client, env.Now), f1api.NewOpenF1(env.Client, env.Now)}
 	err := a.run(ctx, args)
@@ -81,6 +81,7 @@ func Run(ctx context.Context, args []string, env Env) int {
 		return 0
 	case ctx.Err() != nil:
 		fmt.Fprintln(env.Stderr, "中断しました")
+		return 130
 	case errors.As(err, &ce):
 		fmt.Fprintln(env.Stderr, "エラー: "+ce.Message)
 		if ce.Hint != "" {
@@ -211,9 +212,15 @@ func (a *app) standings(ctx context.Context, o options) error {
 		season = f1api.CurrentYear(a.Now())
 	}
 	drivers, err := a.jolpica.DriverStandings(ctx, season)
-	if err == nil && len(drivers) == 0 && o.year == 0 {
-		season-- // no race has been held this year
-		drivers, err = a.jolpica.DriverStandings(ctx, season)
+	if o.year == 0 {
+		noneYet := err == nil && len(drivers) == 0
+		if noneYet {
+			a.note(fmt.Sprintf("%d年のランキングはまだないため、%d年のランキングを表示します", season, season-1))
+		}
+		if noneYet || a.useLastSeason(ctx, "ランキング", err) {
+			season--
+			drivers, err = a.jolpica.DriverStandings(ctx, season)
+		}
 	}
 	if err != nil {
 		return err
@@ -305,19 +312,17 @@ func (a *app) pace(ctx context.Context, o options) error {
 	}
 	var (
 		laps     []f1api.Lap
-		pits     []f1api.Pit
 		stints   []f1api.Stint
 		messages []f1api.RaceControlMessage
 	)
 	err = together(
 		load(ctx, session, a.openF1.Laps, &laps),
-		load(ctx, session, a.openF1.Pits, &pits),
 		load(ctx, session, a.openF1.Stints, &stints),
 		load(ctx, session, a.openF1.RaceControl, &messages))
 	if err != nil {
 		return err
 	}
-	p, err := analysis.BuildPace(first, second, laps, pits, stints, messages)
+	p, err := analysis.BuildPace(first, second, laps, stints, messages)
 	if err != nil {
 		return err
 	}
@@ -372,25 +377,26 @@ func (a *app) session(ctx context.Context, words []string, year int) (f1api.Race
 
 // race finds the race named by the remaining arguments of a command.
 func (a *app) race(ctx context.Context, words []string, year int) (f1api.Race, error) {
-	// Early in the year, a race of the previous season may be saved although the
-	// new calendar is not. Being offline must not hide it.
-	var unavailable error
 	calendar := func(ctx context.Context, y int) ([]f1api.Race, error) {
 		races, err := a.jolpica.Calendar(ctx, y)
-		if err != nil && year == 0 && y == f1api.CurrentYear(a.Now()) && ctx.Err() == nil {
-			unavailable = err
+		if year == 0 && y == f1api.CurrentYear(a.Now()) && a.useLastSeason(ctx, "日程", err) {
 			return nil, nil
 		}
 		return races, err
 	}
-	race, err := f1api.ResolveRace(ctx, calendar, strings.Join(words, " "), year, a.Now(), a.note)
-	if unavailable != nil {
-		if err != nil {
-			return race, unavailable
-		}
-		a.note(fmt.Sprintf("%d年の日程を取得できないため、%d年のレースを表示します", f1api.CurrentYear(a.Now()), race.Season))
+	return f1api.ResolveRace(ctx, calendar, strings.Join(words, " "), year, a.Now(), a.note)
+}
+
+// useLastSeason reports whether to do without this season's data after err, and
+// tells the user. Until the first race there is little in it, so being offline
+// must not hide the last season, which may be saved.
+func (a *app) useLastSeason(ctx context.Context, what string, err error) bool {
+	if err == nil || ctx.Err() != nil || !f1api.OffSeason(a.Now()) {
+		return false
 	}
-	return race, err
+	year := f1api.CurrentYear(a.Now())
+	a.note(fmt.Sprintf("%d年の%sを取得できないため、%d年のデータを使います(%v)", year, what, year-1, err))
+	return true
 }
 
 // note tells the user something about the output, without becoming part of it.

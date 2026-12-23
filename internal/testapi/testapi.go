@@ -30,10 +30,10 @@ var recorded = map[string]string{
 	openF1 + "sessions?year=2026&session_name=Race":      "sessions-2026",
 	openF1 + "drivers?session_key=11436":                 "abudhabi-drivers",
 	openF1 + "stints?session_key=11436":                  "abudhabi-stints",
-	openF1 + "pit?session_key=11436":                     "abudhabi-pit",
 	openF1 + "race_control?session_key=11436":            "abudhabi-race_control",
 	openF1 + "session_result?session_key=11436":          "abudhabi-session_result",
 	openF1 + "laps?session_key=11436":                    "abudhabi-laps",
+	openF1 + "race_control?session_key=11404":            "rc-11404",
 }
 
 // API is an http.RoundTripper that answers from testdata. Like the real APIs,

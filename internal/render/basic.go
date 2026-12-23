@@ -3,6 +3,7 @@ package render
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	"f1-cli/internal/f1api"
 )
@@ -65,7 +66,7 @@ func standingsTable(standings []f1api.StandingRow, drivers bool, st Style) strin
 	for _, s := range standings {
 		row := []string{"-", s.Name}
 		if full {
-			row = []string{"-", text(s.Code), s.Name, text(s.Team)}
+			row = []string{"-", text(s.Code), s.Name, strings.Join(s.Teams, " / ")}
 		}
 		if s.Position > 0 {
 			row[0] = strconv.Itoa(s.Position)
@@ -92,8 +93,6 @@ func Result(r f1api.Race, results []f1api.ResultRow, st Style) string {
 		}
 		time := x.Status
 		switch {
-		case x.Disqualified():
-			row[0] = "D" // like R for retired
 		case x.LapsBehind > 0:
 			time = fmt.Sprintf("+%d周", x.LapsBehind)
 		case x.Time != nil:

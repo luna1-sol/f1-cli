@@ -33,7 +33,7 @@ func NeutralPeriods(messages []f1api.RaceControlMessage) []NeutralPeriod {
 
 	periods := []NeutralPeriod{}
 	var current *NeutralPeriod
-	lap := 0
+	lap := 1
 	extend := func(date time.Time) {
 		current.EndLap = max(current.EndLap, lap)
 		current.EndDate = date
@@ -44,25 +44,21 @@ func NeutralPeriods(messages []f1api.RaceControlMessage) []NeutralPeriod {
 	}
 	for _, m := range messages {
 		if m.LapNumber != nil {
-			lap = *m.LapNumber
+			lap = max(*m.LapNumber, 1) // it can be 0 before the start
 		}
-		if current != nil && current.Kind == RedFlag {
-			if containsAny(m.Message, "RESUME", "STANDING START", "ROLLING START", "SAFETY CAR WILL", "EXTRA FORMATION LAP") {
-				extend(m.Date)
-				continue
-			}
-			// Nothing announces that racing is back to normal, so the period
-			// ends when the race has moved on without another message about the
-			// restart. That may take a lap, for an extra formation lap.
-			if lap > current.EndLap+1 {
-				finish()
-			}
+		// Nothing announces that racing is back to normal after a red flag, so
+		// the period ends with the last message about the restart. It may come
+		// several laps after the first, which the cars drive behind the safety
+		// car.
+		if current != nil && current.Kind == RedFlag && isStart(m) {
+			extend(m.Date)
+			continue
 		}
 
 		kind := opens(m)
 		if finished := isFlag(m, "CHEQUERED"); finished || kind != "" {
 			if current != nil {
-				if current.Kind != RedFlag { // which ended with its last message
+				if current.Kind != RedFlag {
 					extend(m.Date)
 				}
 				finish()
@@ -96,6 +92,14 @@ func opens(m f1api.RaceControlMessage) string {
 	default:
 		return SafetyCar
 	}
+}
+
+// isStart reports whether m is about how the race starts or resumes. Messages
+// about incidents also mention starts, but not at their beginning.
+func isStart(m f1api.RaceControlMessage) bool {
+	return slices.ContainsFunc(
+		[]string{"RACE WILL RESUME", "STANDING START", "ROLLING START", "EXTRA FORMATION LAP", "SAFETY CAR WILL ENTER PITS"},
+		func(prefix string) bool { return strings.HasPrefix(m.Message, prefix) })
 }
 
 func isFlag(m f1api.RaceControlMessage, flag string) bool { return m.Flag != nil && *m.Flag == flag }

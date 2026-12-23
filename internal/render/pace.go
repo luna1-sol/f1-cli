@@ -40,13 +40,17 @@ func Pace(r f1api.Race, p analysis.Pace, st Style) string {
 	if len(stints) > 1 {
 		out += "\n" + lines(st, "スティント別") + Table(stints, []bool{false, false, true, true, true}, st)
 	}
-	return out + "\n" + sentence(st,
+	out += "\n" + sentence(st,
 		fmt.Sprintf("除外した周: %s %d、%s %d", a.Code, excluded(a), b.Code, excluded(b)),
 		"(1周目、ピット、SC・VSC・赤旗)")
+	if a.Excluded.NoTime+b.Excluded.NoTime > 0 {
+		out += lines(st, fmt.Sprintf("OpenF1に記録のない周: %s %d、%s %d", a.Code, a.Excluded.NoTime, b.Code, b.Excluded.NoTime))
+	}
+	return out
 }
 
 func excluded(d analysis.DriverPace) int {
-	return d.Excluded.Lap1 + d.Excluded.NoTime + d.Excluded.Pit + d.Excluded.Neutral
+	return d.Excluded.Lap1 + d.Excluded.Pit + d.Excluded.Neutral
 }
 
 func commonLaps(p analysis.Pace, st Style) string {

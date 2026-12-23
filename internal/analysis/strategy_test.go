@@ -80,6 +80,16 @@ func TestBuildStrategyIncompleteData(t *testing.T) {
 	}
 }
 
+// OpenF1 does not mark every disqualified driver, and drivers can finish too
+// many laps behind to be classified.
+func TestBuildStrategyUnclassified(t *testing.T) {
+	s := BuildStrategy(nil, nil, []f1api.SessionResult{
+		{DriverNumber: 1, NumberOfLaps: new(56), Position: new(1)}, {DriverNumber: 44, NumberOfLaps: new(56)}}, nil)
+	if first, second := s.Rows[0].Status, s.Rows[1].Status; first != "finished" || second != "NC" {
+		t.Errorf("status = %q and %q, want finished and NC", first, second)
+	}
+}
+
 // The API leaves out the number of laps of disqualified drivers.
 func TestBuildStrategyDisqualifiedWithoutLaps(t *testing.T) {
 	var results []f1api.SessionResult

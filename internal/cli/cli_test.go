@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -66,6 +68,16 @@ func (r result) wantOK(t *testing.T, parts ...string) {
 	}
 }
 
+// wantNote is like wantOK for a command that also tells the user something.
+func (r result) wantNote(t *testing.T, note string, parts ...string) {
+	t.Helper()
+	if strings.Count(r.stderr, "\n") != 1 || !strings.HasPrefix(r.stderr, "注意: ") || !strings.Contains(r.stderr, note) {
+		t.Errorf("stderr = %q, want a note with %q", r.stderr, note)
+	}
+	r.stderr = ""
+	r.wantOK(t, parts...)
+}
+
 func (r result) wantError(t *testing.T, code int, parts ...string) {
 	t.Helper()
 	if r.code != code || r.stdout != "" {
@@ -118,15 +130,21 @@ func TestStandings(t *testing.T) {
 		t.Errorf("line = %q", line)
 	}
 	r.wantOK(t, "736")
+	if line := lineWith(t, r.stdout, "LAW"); !strings.Contains(line, "RB F1 Team / Red Bull") {
+		t.Errorf("line = %q", line)
+	}
 
 	v := run(t, setup{}, "standings", "--json").decode(t)
 	if v["season"] != 2026.0 || len(v["drivers"].([]any)) != 25 || len(v["constructors"].([]any)) != 11 {
 		t.Errorf("season %v", v["season"])
 	}
+	if teams := v["drivers"].([]any)[8].(map[string]any)["teams"]; !reflect.DeepEqual(teams, []any{"RB F1 Team", "Red Bull"}) {
+		t.Errorf("teams = %v", teams)
+	}
 }
 
 func TestStandingsInTheNewYear(t *testing.T) {
-	run(t, setup{now: "2027-01-10"}, "standings").wantOK(t, "2026", "ANT")
+	run(t, setup{now: "2027-01-10"}, "standings").wantNote(t, "2027年のランキングはまだない", "2026年 ドライバーランキング", "ANT")
 	run(t, setup{now: "2027-01-10"}, "standings", "--year", "2027").wantError(t, 1, "2027年")
 }
 
@@ -259,7 +277,9 @@ type offline struct{}
 
 func (offline) RoundTrip(*http.Request) (*http.Response, error) { return nil, errors.New("offline") }
 
-func TestCachedRaceOfflineInTheNewYear(t *testing.T) {
+// Until the first race of a year, the saved data of last season is what matters.
+// Later, it must not pass for this season's.
+func TestOfflineInTheNewYear(t *testing.T) {
 	dir := t.TempDir()
 	client := func(now string, transport http.RoundTripper) *fetch.Client {
 		day, err := time.Parse(time.DateOnly, now)
@@ -271,12 +291,36 @@ func TestCachedRaceOfflineInTheNewYear(t *testing.T) {
 			Sleep: func(context.Context, time.Duration) error { return nil },
 		})
 	}
-	run(t, setup{client: client("2026-12-23", new(testapi.API))}, "strategy", "abu", "dhabi").wantOK(t)
+	online := client("2026-12-23", new(testapi.API))
+	run(t, setup{client: online}, "strategy", "abu", "dhabi").wantOK(t)
+	run(t, setup{client: online}, "standings").wantOK(t)
 
-	r := run(t, setup{now: "2027-01-10", client: client("2027-01-10", offline{})}, "strategy", "abu", "dhabi")
-	if r.code != 0 || !strings.Contains(r.stdout, "Abu Dhabi Grand Prix 2026") || !strings.Contains(r.stderr, "2027年") {
-		t.Errorf("exit %d, stdout %.60q, stderr %q", r.code, r.stdout, r.stderr)
+	january := func(args ...string) result {
+		return run(t, setup{now: "2027-01-10", client: client("2027-01-10", offline{})}, args...)
+	}
+	january("strategy", "abu", "dhabi").wantNote(t, "2027年の日程を取得できない", "Abu Dhabi Grand Prix 2026")
+	january("standings").wantNote(t, "2027年のランキングを取得できない", "2026年 ドライバーランキング")
+	january("strategy", "atlantis").wantError(t, 1, "2026年に見つかりません")
+	const noConnection = "エラー: api.jolpi.ca に接続できませんでした"
+	january("strategy", "--year", "2027").wantError(t, 1, noConnection)
+	january("standings", "--year", "2027").wantError(t, 1, noConnection)
+
+	for _, args := range [][]string{{"strategy", "abu", "dhabi"}, {"standings"}} {
+		run(t, setup{now: "2027-03-10", client: client("2027-03-10", offline{})}, args...).wantError(t, 1, noConnection)
 	}
 	// Without any saved calendar, the connection is the problem to report.
-	run(t, setup{client: fetch.New(fetch.Config{CacheDir: t.TempDir(), Transport: offline{}})}, "result").wantError(t, 1, "接続できません")
+	run(t, setup{client: fetch.New(fetch.Config{CacheDir: t.TempDir(), Transport: offline{}})}, "result").wantError(t, 1, noConnection)
+}
+
+func TestInterrupted(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	now := func() time.Time { return time.Date(2027, 1, 10, 0, 0, 0, 0, time.UTC) }
+	for _, args := range [][]string{{"next"}, {"result"}, {"standings"}} {
+		var stderr bytes.Buffer
+		code := Run(ctx, args, Env{Client: new(testapi.API).Client(t, now), Now: now, Stdout: io.Discard, Stderr: &stderr})
+		if code != 130 || stderr.String() != "中断しました\n" {
+			t.Errorf("%v: exit %d, stderr %q", args, code, stderr.String())
+		}
+	}
 }
