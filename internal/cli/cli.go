@@ -1,0 +1,265 @@
+// Package cli runs the commands of f1.
+package cli
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"strings"
+	"time"
+
+	"f1-cli/internal/clierr"
+	"f1-cli/internal/f1api"
+	"f1-cli/internal/fetch"
+	"f1-cli/internal/render"
+)
+
+const usage = `F1のレースを振り返るCLI
+
+使い方:
+  f1 next                  次のレースの日程(日本時間)
+  f1 standings             ドライバーとチームのランキング
+  f1 result [GP]           レース結果
+  f1 strategy [GP]         全員のタイヤ戦略(2023年以降)
+  f1 pace <A> <B> [GP]     2人のペース比較(2023年以降)
+
+GPには名前、開催地、サーキット、ラウンド番号を指定できます。
+省略すると、終わったレースのうち最新のものを使います。
+
+オプション:
+  --year <年>   シーズンを指定(next以外)
+  --json        JSONで出力
+  --version     バージョンを表示
+  --help        この説明を表示
+
+例:
+  f1 strategy monza
+  f1 pace VER NOR suzuka --year 2024
+`
+
+const seeHelp = "使い方は f1 --help で確認できます"
+
+const firstSeason = 1950
+
+// Env is what a command needs from the outside world.
+type Env struct {
+	Client  *fetch.Client
+	Now     func() time.Time
+	Stdout  io.Writer
+	Stderr  io.Writer
+	Style   render.Style
+	Version string
+}
+
+// options are the arguments that follow the name of a command.
+type options struct {
+	json bool
+	year int // 0 if not given
+	args []string
+}
+
+// app is one run of f1.
+type app struct {
+	Env
+	jolpica *f1api.Jolpica
+	openF1  *f1api.OpenF1
+}
+
+// Run runs the command in args and returns its exit code: 1 for a failure and
+// 2 for incorrect usage.
+func Run(ctx context.Context, args []string, env Env) int {
+	a := &app{env, f1api.NewJolpica(env.Client, env.Now), f1api.NewOpenF1(env.Client, env.Now)}
+	err := a.run(ctx, args)
+	var ce *clierr.Error
+	switch {
+	case err == nil:
+		return 0
+	case ctx.Err() != nil:
+		fmt.Fprintln(env.Stderr, "中断しました")
+	case errors.As(err, &ce):
+		fmt.Fprintln(env.Stderr, "エラー: "+ce.Message)
+		if ce.Hint != "" {
+			fmt.Fprintln(env.Stderr, ce.Hint)
+		}
+		return ce.ExitCode
+	default:
+		fmt.Fprintln(env.Stderr, "予期しないエラー:", err)
+	}
+	return 1
+}
+
+func (a *app) run(ctx context.Context, args []string) error {
+	name := "help"
+	if len(args) > 0 {
+		name, args = args[0], args[1:]
+	}
+	var command func(context.Context, options) error
+	takesYear := true
+	switch name {
+	case "help", "--help", "-help", "-h":
+		return a.print(usage)
+	case "version", "--version", "-version":
+		return a.print("f1 " + a.Version + "\n")
+	case "next":
+		command, takesYear = a.next, false
+	case "standings":
+		command = a.standings
+	case "result":
+		command = a.result
+	default:
+		return clierr.Usage(fmt.Sprintf("「%s」というコマンドはありません", name), seeHelp)
+	}
+	o, err := parse(name, args, takesYear)
+	if errors.Is(err, flag.ErrHelp) {
+		return a.print(usage)
+	}
+	if err != nil {
+		return err
+	}
+	return command(ctx, o)
+}
+
+// parse reads options before, between and after the other arguments. The flag
+// package on its own stops at the first argument that is not an option.
+func parse(name string, args []string, takesYear bool) (options, error) {
+	var o options
+	flags := flag.NewFlagSet(name, flag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.BoolVar(&o.json, "json", false, "")
+	if takesYear {
+		flags.IntVar(&o.year, "year", 0, "")
+	}
+	for {
+		if err := flags.Parse(args); err != nil {
+			if errors.Is(err, flag.ErrHelp) {
+				return o, err
+			}
+			return o, clierr.Usage("オプションが正しくありません: "+err.Error(), seeHelp)
+		}
+		args = flags.Args()
+		if len(args) == 0 {
+			break
+		}
+		o.args = append(o.args, args[0])
+		args = args[1:]
+	}
+	yearGiven := false
+	flags.Visit(func(f *flag.Flag) { yearGiven = yearGiven || f.Name == "year" })
+	if yearGiven && o.year < firstSeason {
+		return o, clierr.Usage(fmt.Sprintf("--year には%d以降の年を指定してください", firstSeason), seeHelp)
+	}
+	return o, nil
+}
+
+func noArguments(command string, o options) error {
+	if len(o.args) > 0 {
+		return clierr.Usage(fmt.Sprintf("f1 %s に「%s」は指定できません", command, strings.Join(o.args, " ")), seeHelp)
+	}
+	return nil
+}
+
+func (a *app) next(ctx context.Context, o options) error {
+	if err := noArguments("next", o); err != nil {
+		return err
+	}
+	race, season, err := a.nextRace(ctx)
+	if err != nil {
+		return err
+	}
+	if o.json {
+		return a.printJSON(struct {
+			Race *f1api.Race `json:"race"`
+		}{race})
+	}
+	return a.print(render.Next(race, season, a.Style))
+}
+
+// nextRace returns the first race that is not over. If there is none, it
+// returns the season whose calendar is missing.
+func (a *app) nextRace(ctx context.Context) (*f1api.Race, int, error) {
+	now := a.Now()
+	season := f1api.CurrentYear(now)
+	for {
+		races, err := a.jolpica.Calendar(ctx, season)
+		if err != nil || len(races) == 0 {
+			return nil, season, err
+		}
+		for _, r := range races {
+			if !r.Finished(now) {
+				return &r, season, nil
+			}
+		}
+		season++
+	}
+}
+
+func (a *app) standings(ctx context.Context, o options) error {
+	if err := noArguments("standings", o); err != nil {
+		return err
+	}
+	season := o.year
+	if season == 0 {
+		season = f1api.CurrentYear(a.Now())
+	}
+	drivers, err := a.jolpica.DriverStandings(ctx, season)
+	if err == nil && len(drivers) == 0 && o.year == 0 {
+		season-- // no race has been held this year
+		drivers, err = a.jolpica.DriverStandings(ctx, season)
+	}
+	if err != nil {
+		return err
+	}
+	if len(drivers) == 0 {
+		return clierr.New(fmt.Sprintf("%d年のランキングはまだありません", season), "")
+	}
+	constructors, err := a.jolpica.ConstructorStandings(ctx, season)
+	if err != nil {
+		return err
+	}
+	if o.json {
+		return a.printJSON(struct {
+			Season       int                 `json:"season"`
+			Drivers      []f1api.StandingRow `json:"drivers"`
+			Constructors []f1api.StandingRow `json:"constructors"`
+		}{season, drivers, constructors})
+	}
+	return a.print(render.Standings(season, drivers, constructors, a.Style))
+}
+
+func (a *app) result(ctx context.Context, o options) error {
+	race, err := a.race(ctx, o.args, o.year)
+	if err != nil {
+		return err
+	}
+	rows, err := a.jolpica.Results(ctx, race)
+	if err != nil {
+		return err
+	}
+	if o.json {
+		return a.printJSON(struct {
+			Race f1api.Race        `json:"race"`
+			Rows []f1api.ResultRow `json:"rows"`
+		}{race, rows})
+	}
+	return a.print(render.Result(race, rows, a.Style))
+}
+
+// race finds the race named by the remaining arguments of a command.
+func (a *app) race(ctx context.Context, words []string, year int) (f1api.Race, error) {
+	return f1api.ResolveRace(ctx, a.jolpica.Calendar, strings.Join(words, " "), year, a.Now())
+}
+
+func (a *app) print(s string) error {
+	_, err := io.WriteString(a.Stdout, s)
+	return err
+}
+
+func (a *app) printJSON(v any) error {
+	e := json.NewEncoder(a.Stdout)
+	e.SetEscapeHTML(false)
+	e.SetIndent("", "  ")
+	return e.Encode(v)
+}
