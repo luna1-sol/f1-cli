@@ -1,0 +1,136 @@
+package analysis
+
+import (
+	"errors"
+	"math"
+	"strings"
+	"testing"
+	"time"
+
+	"f1-cli/internal/clierr"
+	"f1-cli/internal/f1api"
+)
+
+func comparePace(t *testing.T, a, b string) (Pace, error) {
+	t.Helper()
+	drivers := load[f1api.Driver](t, "abudhabi-drivers")
+	da, err := FindDriver(drivers, a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := FindDriver(drivers, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return BuildPace(da, db,
+		load[f1api.Lap](t, "abudhabi-laps"),
+		load[f1api.Pit](t, "abudhabi-pit"),
+		load[f1api.Stint](t, "abudhabi-stints"),
+		load[f1api.RaceControlMessage](t, "abudhabi-race_control"))
+}
+
+func near(got, want float64) bool { return math.Abs(got-want) <= 0.001 }
+
+func TestBuildPace(t *testing.T) {
+	p, err := comparePace(t, "VER", "PIA")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		got                DriverPace
+		code               string
+		laps               int
+		mean, median, best float64
+		excluded           Excluded
+	}{
+		{p.A, "VER", 50, 89.088, 89.204, 87.335, Excluded{Lap1: 1, Pit: 4, Neutral: 3}},
+		{p.B, "PIA", 52, 89.443, 89.728, 88.070, Excluded{Lap1: 1, Pit: 2, Neutral: 3}},
+	} {
+		g := tt.got
+		if g.Code != tt.code || len(g.CleanLaps) != tt.laps || g.Excluded != tt.excluded {
+			t.Errorf("%s: %d clean laps, excluded %+v", g.Code, len(g.CleanLaps), g.Excluded)
+		}
+		if !near(g.Mean, tt.mean) || !near(g.Median, tt.median) || !near(g.Best, tt.best) {
+			t.Errorf("%s: mean %.3f, median %.3f, best %.3f", g.Code, g.Mean, g.Median, g.Best)
+		}
+	}
+	if p.CommonLaps != 50 || len(p.Deltas) != 50 || !near(*p.MeanDelta, -0.327) {
+		t.Errorf("%d common laps, mean delta %.3f", p.CommonLaps, *p.MeanDelta)
+	}
+	if len(p.A.Stints) != 3 || len(p.B.Stints) != 2 {
+		t.Fatalf("stints: %d and %d", len(p.A.Stints), len(p.B.Stints))
+	}
+	clean := 0
+	for _, s := range p.A.Stints {
+		clean += s.CleanLaps
+	}
+	if first := p.A.Stints[0]; clean != 50 || first.Compound != "SOFT" || first.StartLap != 1 || first.EndLap != 14 || first.CleanLaps != 11 {
+		t.Errorf("%d clean laps in stints, first %+v", clean, p.A.Stints[0])
+	}
+}
+
+func TestBuildPaceWithoutLaps(t *testing.T) {
+	_, err := comparePace(t, "VER", "LIN")
+	var ce *clierr.Error
+	if !errors.As(err, &ce) || !strings.Contains(ce.Message, "比較できる周がありません") || !strings.Contains(ce.Message, "LIN") {
+		t.Errorf("error = %v", err)
+	}
+}
+
+func TestBuildPaceSameDriver(t *testing.T) {
+	_, err := comparePace(t, "VER", "3")
+	var ce *clierr.Error
+	if !errors.As(err, &ce) || ce.ExitCode != 2 {
+		t.Errorf("error = %v", err)
+	}
+}
+
+// Laps are matched with safety cars by time, because a lapped driver is on a
+// lower lap number than the leader, whose laps race control counts.
+func TestBuildPaceMatchesSafetyCarByTime(t *testing.T) {
+	start := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	seconds := 60.0
+	var laps []f1api.Lap
+	for driver, offset := range map[int]int{1: 0, 2: 1} { // driver 2 is one lap behind
+		for n := 1; n <= 9; n++ {
+			at := start.Add(time.Duration(n+offset) * time.Minute)
+			laps = append(laps, f1api.Lap{DriverNumber: driver, LapNumber: n, DateStart: &at, LapDuration: &seconds})
+		}
+	}
+	// The safety car is out while the leader is on lap 6 and driver 2 on lap 5.
+	deployed, ending := message(6, 6, "SafetyCar", "", "SAFETY CAR DEPLOYED"), message(6, 6, "SafetyCar", "", "SAFETY CAR IN THIS LAP")
+	deployed.Date, ending.Date = deployed.Date.Add(10*time.Second), ending.Date.Add(50*time.Second)
+
+	p, err := BuildPace(f1api.Driver{DriverNumber: 1, NameAcronym: "ONE"}, f1api.Driver{DriverNumber: 2, NameAcronym: "TWO"},
+		laps, nil, nil, []f1api.RaceControlMessage{deployed, ending})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tt := range []struct {
+		pace    DriverPace
+		missing int
+	}{{p.A, 6}, {p.B, 5}} {
+		if tt.pace.Excluded.Neutral != 1 {
+			t.Errorf("%s: %d neutral laps, want 1", tt.pace.Code, tt.pace.Excluded.Neutral)
+		}
+		for _, l := range tt.pace.CleanLaps {
+			if l.Lap == tt.missing {
+				t.Errorf("%s: lap %d counted as clean", tt.pace.Code, l.Lap)
+			}
+		}
+	}
+}
+
+func TestFindDriver(t *testing.T) {
+	drivers := load[f1api.Driver](t, "abudhabi-drivers")
+	for query, want := range map[string]int{"VER": 3, "ver": 3, "verstappen": 3, "3": 3, "Pérez": 11, "hulkenberg": 27} {
+		if d, err := FindDriver(drivers, query); err != nil || d.DriverNumber != want {
+			t.Errorf("FindDriver(%q) = %d, %v; want %d", query, d.DriverNumber, err, want)
+		}
+	}
+	_, err := FindDriver(drivers, "XXX")
+	var ce *clierr.Error
+	if !errors.As(err, &ce) || !strings.Contains(ce.Hint, "VER") || !strings.Contains(ce.Hint, "LIN") {
+		t.Errorf("error = %v", err)
+	}
+}

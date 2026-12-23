@@ -162,7 +162,7 @@ func listRaces(races []Race) string {
 // matchRaces returns the races that match query best: whole fields first, then
 // the start of a word, then any part.
 func matchRaces(races []Race, query string) []Race {
-	q := normalize(query)
+	q := Normalize(query)
 	if q == "" {
 		return nil
 	}
@@ -176,7 +176,7 @@ func matchRaces(races []Race, query string) []Race {
 	} {
 		found := filterRaces(races, func(r Race) bool {
 			return slices.ContainsFunc([]string{r.Name, r.CircuitID, r.CircuitName, r.Locality, r.Country},
-				func(f string) bool { return match(normalize(f)) })
+				func(f string) bool { return match(Normalize(f)) })
 		})
 		if len(found) > 0 {
 			return found
@@ -195,9 +195,9 @@ func filterRaces(races []Race, keep func(Race) bool) []Race {
 	return kept
 }
 
-// normalize reduces s to lower-case words without accents, punctuation or
+// Normalize reduces s to lower-case words without accents, punctuation or
 // "Grand Prix".
-func normalize(s string) string {
+func Normalize(s string) string {
 	var b strings.Builder
 	for _, r := range norm.NFD.String(strings.ToLower(s)) {
 		switch {
